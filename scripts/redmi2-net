@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-net — 红米 2 (wt88047) 网络与远程访问辅助
+
+子命令：
+  redmi2-net status           显示所有网卡/地址/默认路由/WiFi 状态
+  redmi2-net fix-wifi         关掉 WiFi 省电（长期在线 + 热点必须关）
+  redmi2-net ntp              配置国内 NTP（没有 RTC 电池，每次上电都从 1970 起）
+  redmi2-net ssh [show|enable|port N]   查看或调整 SSH
+  redmi2-net webssh           查看 webssh（8888）状态
+  redmi2-net info             打印所有可用访问地址（SSH / webssh / usb0）
+
+背景（均已从实物镜像核对）：
+  · 镜像里 /etc/NetworkManager/conf.d/default-wifi-powersave-on.conf 设的是
+    `wifi.powersave = 3`，即**开启**省电。长期在线当服务器/热点时这会导致
+    延迟抖动、吞吐掉一半、热点掉客户端。改成 2（关闭）再重连 WiFi。
+  · 没有 RTC 纽扣电池（设备树里 qcom,pm8941-rtc 有，但断电不保时），
+    系统时间靠 timesyncd 联网同步。默认 NTP 是 ntp.ubuntu.com，国内绕远。
+  · SSH 默认 22、webssh 8888、USB NCM usb0 固定 192.168.100.1；
+    ncm-serial 服务会在 ttyGS0 挂免密 agetty（插 USB 就能进 shell）。
+"""
+import os
+import re
+import subprocess
+import sys
+
+NM_CONF = "/etc/NetworkManager/conf.d/90-redmi2-wifi-powersave-off.conf"
+TIMESYNC_DIR = "/etc/systemd/timesyncd.conf.d"
+TIMESYNC_CONF = TIMESYNC_DIR + "/10-redmi2-cn-ntp.conf"
+
+NTP_SERVERS = ["ntp.aliyun.com", "ntp1.aliyun.com", "ntp.tencent.com", "ntp.ntsc.ac.cn"]
+NTP_FALLBACK = ["ntp.tuna.tsinghua.edu.cn", "cn.pool.ntp.org"]
+
+C_RED = "\033[31m"
+C_YEL = "\033[33m"
+C_GRN = "\033[32m"
+C_DIM = "\033[2m"
+C_RESET = "\033[0m"
+
+
+def color(text, level):
+    if not (sys.stdout.isatty() and not os.environ.get("NO_COLOR")):
+        return text
+    return {"ok": C_GRN, "warn": C_YEL, "bad": C_RED, "dim": C_DIM}.get(level, "") + text + C_RESET
+
+
+def run(cmd, timeout=30):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stdout or r.stderr).strip()
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def write_file(path, content, mode=0o644):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, mode)
+        return True, ""
+    except OSError as e:
+        return False, str(e)
+
+
+# ------------------------- 状态 -------------------------
+def ifaces():
+    out = []
+    for name in sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else []:
+        if name == "lo":
+            continue
+        base = "/sys/class/net/" + name
+        d = {
+            "name": name,
+            "operstate": read(base + "/operstate"),
+            "carrier": read(base + "/carrier"),
+            "type": read(base + "/type"),
+            "addr": read(base + "/address"),
+            "speed": read(base + "/speed"),
+        }
+        # 类型：1=ethernet, 801=wlan
+        d["kind"] = "wifi" if d["type"] == "801" else ("ether" if d["type"] == "1" else "other")
+        out.append(d)
+    return out
+
+
+def addrs():
+    ok, out = run(["ip", "-4", "-o", "addr", "show", "scope", "global"])
+    res = {}
+    for line in out.splitlines():
+        m = re.match(r"\d+:\s+(\S+)\s+inet\s+(\S+)", line)
+        if m:
+            res.setdefault(m.group(1), []).append(m.group(2))
+    return res
+
+
+def default_routes():
+    ok, out = run(["ip", "-4", "route", "show", "default"])
+    return [l.strip() for l in out.splitlines() if l.strip()]
+
+
+def wifi_info():
+    ok, out = run(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
+    items = []
+    if ok:
+        for line in out.splitlines():
+            p = line.split(":")
+            if len(p) >= 4 and p[1] in ("wifi", "ethernet"):
+                items.append({"device": p[0], "type": p[1], "state": p[2], "connection": p[3]})
+    return items
+
+
+def powersave_value():
+    """当前生效的 wifi.powersave（NetworkManager 配置 + 每个 wifi 连接）。"""
+    # NM 配置：2=off 3=on
+    best = None
+    for p in sorted(os.listdir("/etc/NetworkManager/conf.d")) if os.path.isdir("/etc/NetworkManager/conf.d") else []:
+        if not p.endswith(".conf"):
+            continue
+        txt = read("/etc/NetworkManager/conf.d/" + p)
+        for m in re.finditer(r"^\s*wifi\.powersave\s*=\s*(\d+)", txt, re.M):
+            best = int(m.group(1))  # 后匹配的覆盖前面的
+    return best
+
+
+def ntp_status():
+    out = {}
+    ok, txt = run(["timedatectl", "show"])
+    for line in txt.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k in ("NTP", "NTPSynchronized", "TimeUSec", "SystemClockSynchronized"):
+                out[k] = v
+    out["timesyncd"] = run(["systemctl", "is-active", "systemd-timesyncd"])[1]
+    out["config"] = os.path.exists(TIMESYNC_CONF)
+    # systemd-timesyncd 在部分 Ubuntu 版本不在默认安装里，改用 chrony 检测
+    if not os.path.exists("/usr/lib/systemd/systemd-timesyncd"):
+        out["timesyncd_installed"] = False
+        out["chrony"] = run(["systemctl", "is-active", "chrony"])[1]
+    else:
+        out["timesyncd_installed"] = True
+    return out
+
+
+def ssh_port():
+    txt = read("/etc/ssh/sshd_config")
+    port = 22
+    for m in re.finditer(r"^\s*Port\s+(\d+)", txt, re.M):
+        port = int(m.group(1))
+    for p in sorted(os.listdir("/etc/ssh/sshd_config.d")) if os.path.isdir("/etc/ssh/sshd_config.d") else []:
+        if p.endswith(".conf"):
+            for m in re.finditer(r"^\s*Port\s+(\d+)", read("/etc/ssh/sshd_config.d/" + p), re.M):
+                port = int(m.group(1))
+    return port
+
+
+def listening_ports():
+    ok, out = run(["ss", "-tlnp"])
+    res = []
+    if ok:
+        for line in out.splitlines()[1:]:
+            p = line.split()
+            if len(p) >= 4:
+                res.append((p[3], p[-1] if len(p) > 5 else ""))
+    return res
+
+
+# ------------------------- 子命令 -------------------------
+def cmd_status():
+    cs = addrs()
+    print(color("红米 2 网络状态", "dim"))
+    print()
+    for d in ifaces():
+        a = cs.get(d["name"], [])
+        st = d["operstate"]
+        lvl = "ok" if st == "up" else "dim"
+        extra = []
+        if d["kind"] == "wifi":
+            extra.append("WiFi")
+        if d["speed"] and d["speed"].isdigit():
+            extra.append("%s Mb/s" % d["speed"])
+        print("  %-10s %-7s %-8s %s  %s" % (
+            d["name"], color(st, lvl), d["kind"],
+            ",".join(a) or "-", " ".join(extra)))
+    print()
+    dr = default_routes()
+    print("默认路由  " + (dr[0] if dr else color("无（没网）", "bad")))
+    print()
+    ps = powersave_value()
+    if ps is not None:
+        if ps == 2:
+            print("WiFi 省电  " + color("已关闭（2）", "ok"))
+        elif ps == 3:
+            print("WiFi 省电  " + color("开启（3）—— 长期在线/热点建议关掉，跑 redmi2-net fix-wifi", "warn"))
+        else:
+            print("WiFi 省电  值=%d" % ps)
+    else:
+        print("WiFi 省电  " + color("未配置（NetworkManager 默认通常是开）", "warn"))
+    wi = wifi_info()
+    if wi:
+        print()
+        for w in wi:
+            print("  %-10s %-8s %-18s %s" % (w["device"], w["type"], w["state"], w["connection"]))
+    n = ntp_status()
+    print()
+    print("时间同步  NTP=%s  同步=%s  timesyncd=%s  国内配置=%s" % (
+        n.get("NTP"), n.get("NTPSynchronized"), n.get("timesyncd"),
+        "是" if n["config"] else "否"))
+    if not n["timesyncd_installed"]:
+        print(color("          注意：镜像里没有 systemd-timesyncd（无 RTC 电池，重启时间会回到 1970）", "warn"))
+        print(color("          解决办法：sudo apt install systemd-timesyncd  然后 redmi2-net ntp", "warn"))
+    print()
+    print("SSH 端口 %d   webssh 端口 8888" % ssh_port())
+    return 0
+
+
+def cmd_fix_wifi():
+    """关闭 WiFi 省电。
+
+    NM 的 wifi.powersave 取值：0=默认，1=忽略，2=禁用省电，3=启用省电。
+    镜像自带 default-wifi-powersave-on.conf 设为 3。我们新增一个按字母序
+    排在后面的 drop-in（90-），后出现的同名 key 覆盖先出现的。
+    """
+    content = '''# 红米 2 长期在线 / 当热点：关掉 WiFi 省电。
+# 镜像自带的 default-wifi-powersave-on.conf 设的是 3（开），
+# NetworkManager 按 conf.d 文件名顺序合并，后匹配的 key 生效。
+# 省电开启会导致延迟抖动、吞吐下降、热点掉客户端。
+[connection]
+wifi.powersave = 2
+'''
+    ok, err = write_file(NM_CONF, content)
+    if not ok:
+        print("写配置失败：%s" % err)
+        return 1
+    print("已写入 %s（wifi.powersave = 2）" % NM_CONF)
+    ok, out = run(["systemctl", "reload", "NetworkManager"])
+    run(["nmcli", "general", "reload"])
+    print("已重载 NetworkManager" + ("" if ok else "（重载失败：%s）" % out))
+    print()
+    print("对已连接的 WiFi 立即生效：")
+    print("  nmcli connection down <名字> && nmcli connection up <名字>")
+    print("  或直接：sudo systemctl restart NetworkManager")
+    return 0
+
+
+def cmd_ntp():
+    if not os.path.exists("/usr/lib/systemd/systemd-timesyncd") and \
+       not os.path.exists("/lib/systemd/systemd-timesyncd"):
+        print("镜像里没有 systemd-timesyncd（这个镜像为精简把它拆掉了）。")
+        print("先装：sudo apt update && sudo apt install -y systemd-timesyncd")
+        print("装完再跑一次：redmi2-net ntp")
+        return 1
+    content = '''# 国内 NTP 源。设备没有 RTC 电池，每次上电时间都从 1970 开始，
+# 全靠联网同步；默认的 ntp.ubuntu.com 在国内绕远。
+[Time]
+NTP=%s
+FallbackNTP=%s
+''' % (" ".join(NTP_SERVERS), " ".join(NTP_FALLBACK))
+    ok, err = write_file(TIMESYNC_CONF, content)
+    if not ok:
+        print("写配置失败：%s" % err)
+        return 1
+    run(["systemctl", "restart", "systemd-timesyncd"])
+    print("已写入 %s" % TIMESYNC_CONF)
+    run(["systemctl", "enable", "--now", "systemd-timesyncd"])
+    ok, out = run(["timedatectl", "timesync-status"])
+    print(out or "(timedatectl timesync-status 无输出，可能还在首次同步)")
+    return 0
+
+
+def cmd_ssh(args):
+    action = args[0] if args else "show"
+    if action == "show":
+        print("SSH 端口: %d" % ssh_port())
+        ok, out = run(["systemctl", "is-active", "ssh"])
+        print("ssh.service: %s" % out)
+        for p, proc in listening_ports():
+            if p.endswith(":22") or ":22" in p:
+                print("监听: %s  %s" % (p, proc))
+        return 0
+    if action == "port" and len(args) > 1:
+        try:
+            newp = int(args[1])
+        except ValueError:
+            print("端口必须是数字")
+            return 1
+        if not (1 <= newp <= 65535):
+            print("端口范围 1-65535")
+            return 1
+        path = "/etc/ssh/sshd_config.d/10-redmi2-port.conf"
+        ok, err = write_file(path, "# 端口由 redmi2-net ssh port 设置\nPort %d\n" % newp)
+        if not ok:
+            print("写配置失败：%s" % err)
+            return 1
+        ok, out = run(["sshd", "-t"])
+        if not ok:
+            print("配置测试失败，已回滚：%s" % out)
+            os.remove(path)
+            return 1
+        run(["systemctl", "reload", "ssh"])
+        print("SSH 端口已改为 %d（记得防火墙/路由器也放行）" % newp)
+        return 0
+    print("用法: redmi2-net ssh [show|port N]")
+    return 1
+
+
+def cmd_webssh():
+    ok, out = run(["systemctl", "is-active", "autowebssh"])
+    print("autowebssh: %s" % out)
+    ok, out = run(["ss", "-tlnp"])
+    for line in out.splitlines():
+        if ":8888" in line:
+            print("监听: " + line.strip())
+    if not ok:
+        print("webssh 未运行（autowebssh 服务）")
+    return 0
+
+
+def cmd_info():
+    cs = addrs()
+    print("访问方式（按推荐顺序）：")
+    print()
+    # usb0
+    usb = cs.get("usb0", [])
+    print("1) USB 直连（免密串口 + usb0 网卡，最可靠）")
+    print("   串口：插 USB 后出现 ttyGS0 / COMx，115200 8N1，免密进 shell")
+    print("   SSH ：%s" % ("ssh umeko@%s" % usb[0].split("/")[0] if usb else "usb0 未起来（ssh umeko@192.168.100.1）"))
+    print()
+    print("2) 局域网 SSH")
+    lan = []
+    for name in ("wlan0", "eth0", "end0"):
+        for a in cs.get(name, []):
+            if not a.startswith("192.168.100."):
+                lan.append((name, a.split("/")[0]))
+    if lan:
+        for name, a in lan:
+            print("   ssh umeko@%s   (%s)" % (a, name))
+    else:
+        print("   还没有 WiFi/有线地址；先 nmtui 配网")
+    print()
+    print("3) webssh 网页终端：http://<上面的 IP>:8888")
+    print()
+    print("默认账号 umeko / 1234（首次登录后请改密码：passwd）")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "status"
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "fix-wifi":
+        return cmd_fix_wifi()
+    if cmd == "ntp":
+        return cmd_ntp()
+    if cmd == "ssh":
+        return cmd_ssh(args[1:])
+    if cmd == "webssh":
+        return cmd_webssh()
+    if cmd == "info":
+        return cmd_info()
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,13 @@
+[Unit]
+Description=Redmi 2 health monitor (temperature / memory / storage / battery)
+Documentation=file:///usr/share/doc/redmi2/README.md
+# 不 Require 任何东西：缺传感器/缺 docker 也能跑，脚本自己判断
+After=multi-user.target
+
+[Service]
+Type=oneshot
+# --guard 只在有异常时输出，正常时静默，适合 journal + timer
+ExecStart=/usr/local/bin/redmi2-health --guard
+# 退出码 1 = 有告警（warn/bad）；不当成失败，避免 systemd 反复重试
+SuccessExitStatus=0 1 2
+Nice=10

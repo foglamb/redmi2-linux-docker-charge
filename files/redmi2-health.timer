@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic Redmi 2 health check (every 10 min)
+Documentation=file:///usr/share/doc/redmi2/README.md
+
+[Timer]
+Unit=redmi2-health.service
+OnBootSec=3min
+OnUnitActiveSec=10min
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

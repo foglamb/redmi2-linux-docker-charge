@@ -15,8 +15,12 @@ SCRIPT = os.path.join(HERE, "..", "scripts", "redmi2-charge-limit")
 FAIL = []
 
 
-def run(state, *args, hi=None, lo=None):
-    """在给定模拟状态下执行脚本，返回 (rc, stdout, 新状态)。"""
+def run(state, *args, hi=None, lo=None, temp=None):
+    """在给定模拟状态下执行脚本，返回 (rc, stdout, 新状态)。
+
+    temp: 电池温度（°C）。给了就写进模拟状态（脚本的 SimBackend 会读它
+    的 temp 字段）；不给则删掉该字段，模拟"读不到温度"。
+    """
     env = dict(os.environ)
     env["REDMI2_SIM"] = state
     env["LOG"] = os.devnull
@@ -24,6 +28,12 @@ def run(state, *args, hi=None, lo=None):
         env["HI"] = str(hi)
     if lo:
         env["LO"] = str(lo)
+    if temp is not None:
+        with open(state) as f:
+            st0 = json.load(f)
+        st0["temp"] = int(round(temp * 10))   # sysfs 单位是 0.1°C
+        with open(state, "w") as f:
+            json.dump(st0, f)
     p = subprocess.run([sys.executable, SCRIPT] + list(args),
                        capture_output=True, text=True, env=env)
     with open(state) as f:
@@ -162,6 +172,50 @@ print("== 17. check 显示自动再充状态 ==")
 s = newstate(regs={"0x15": 0x36, "0x42": 0x01, "0x13": 0x00, "0x07": 0x15}, capacity=82)
 rc, out, st = run(s, "check")
 check("显示 auto-recharge disabled", "auto-recharge  : disabled" in out, out)
+
+print("== 18. 电池高温：强制停充 + 关自动再充 + 降浮充电压 ==")
+s = newstate(regs={"0x15": 0x59, "0x42": 0x03, "0x13": 0x04, "0x07": 0x11}, capacity=55)
+rc, out, st = run(s, "auto", temp=46.0)
+check("退出码 0", rc == 0, out)
+check("充电位被清（停充）", not (reg(st, "0x42") & 0x02), hex(reg(st, "0x42")))
+check("自动再充被禁（bit2=1）", reg(st, "0x07") & 0x04, hex(reg(st, "0x07")))
+check("浮充电压降到 3.9V", mv(reg(st, "0x15")) == 3900, str(mv(reg(st, "0x15"))))
+check("OTG bit0 保留（0x42 原为 0x03 -> 0x01）", reg(st, "0x42") & 0x01, hex(reg(st, "0x42")))
+check("日志提到高温保护", "触发高温保护" in out, out)
+
+print("== 19. 高温的优先级高于低电量：55% 也停充 ==")
+s = newstate(regs={"0x15": 0x59, "0x42": 0x03, "0x13": 0x04, "0x07": 0x11}, capacity=20)
+rc, out, st = run(s, "auto", temp=50.0)
+check("低电量也停充", not (reg(st, "0x42") & 0x02), hex(reg(st, "0x42")))
+
+print("== 20. 临界温度 45°C 触发 ==")
+s = newstate(regs={"0x15": 0x59, "0x42": 0x03, "0x13": 0x04, "0x07": 0x11}, capacity=55)
+rc, out, st = run(s, "auto", temp=45.0)
+check("45.0°C 触发保护", not (reg(st, "0x42") & 0x02), hex(reg(st, "0x42")))
+
+print("== 21. 温度正常（44.9°C）走常规电量策略 ==")
+s = newstate(regs={"0x15": 0x59, "0x42": 0x03, "0x13": 0x04, "0x07": 0x11}, capacity=30)
+rc, out, st = run(s, "auto", temp=44.9)
+check("30% 时保持充电", reg(st, "0x42") & 0x02, hex(reg(st, "0x42")))
+check("浮充电压没有被改成 3.9V", mv(reg(st, "0x15")) == 4350, str(mv(reg(st, "0x15"))))
+
+print("== 22. 读不到温度时不影响原有逻辑 ==")
+s = newstate(regs={"0x15": 0x59, "0x42": 0x03, "0x13": 0x04, "0x07": 0x11}, capacity=82)
+rc, out, st = run(s, "auto")
+check("82% 正常停充", not (reg(st, "0x42") & 0x02), hex(reg(st, "0x42")))
+check("没有高温日志", "触发高温保护" not in out, out)
+
+print("== 23. check 显示电池温度 ==")
+s = newstate(regs={"0x15": 0x36, "0x42": 0x01, "0x13": 0x00, "0x07": 0x15}, capacity=82)
+rc, out, st = run(s, "check", temp=33.5)
+check("显示 33.5 °C", "33.5" in out and "batt temp" in out, out)
+
+print("== 24. 高温保护可被 restore 撤回 ==")
+s = newstate(regs={"0x15": 0x36, "0x42": 0x01, "0x13": 0x00, "0x07": 0x15}, capacity=55)
+rc, out, st = run(s, "restore")
+check("浮充回 4350", mv(reg(st, "0x15")) == 4350, str(mv(reg(st, "0x15"))))
+check("充电恢复", reg(st, "0x42") & 0x02, hex(reg(st, "0x42")))
+check("自动再充恢复", not (reg(st, "0x07") & 0x04), hex(reg(st, "0x07")))
 
 print()
 if FAIL:

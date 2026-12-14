@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-health — 红米 2 (wt88047) 长期在线健康巡检
+
+只用 python3 标准库 + sysfs，不需要 lm-sensors / smartmontools。
+所有数据都从内核接口直接读，任何一个读不到都不会崩。
+
+子命令：
+  redmi2-health            单次巡检（人类可读）
+  redmi2-health --json     机器可读
+  redmi2-health --watch N  每 N 秒刷新（默认 5）
+  redmi2-health --guard    异常告警（给 timer 用，只在有问题时输出）
+  redmi2-health --logfile  只追加一行历史到 /var/log/redmi2-health.log
+
+数据来源与含义：
+  · 温度：/sys/class/hwmon（msm8916 tsens 注册 cpu0_1 / cpu2_3 / gpu / modem /
+    camera / pm8916 六个传感器；thermal_zone 兜底）
+  · 电池：/sys/class/power_supply/smb1360-battery（capacity / voltage_now /
+    current_now / temp / status / health）
+  · 内存：/proc/meminfo + /sys/block/zram0（zram 压缩后占多少、原始多大）
+  · 存储：statvfs('/') 与 '/var/lib/docker'（如果存在）
+  · 负载：/proc/loadavg、/proc/uptime、CPU 频率
+  · 看门狗：/sys/class/watchdog/watchdog0（pm8916-wdt）
+  · 热管理：/sys/class/thermal/thermal_zone*/policy 与 trip_point_*
+
+告警阈值（环境变量可改）：
+  CPU_TEMP_C=75    CPU 温度超过就告警
+  BATT_TEMP_C=45   电池温度超过就告警（与设备树 soft JEITA 的 warm 阈值一致）
+  ROOT_USE_PCT=90  根分区使用率
+  DOCKER_USE_PCT=85 /var/lib/docker 所在分区
+  LOAD_MAX=8       1 分钟负载
+  FREE_MB=80       可用内存（MemAvailable）
+"""
+import glob
+import json
+import os
+import shutil
+import sys
+import time
+
+# ------------------------- 阈值 -------------------------
+CPU_TEMP_C = float(os.environ.get("CPU_TEMP_C", "75"))
+BATT_TEMP_C = float(os.environ.get("BATT_TEMP_C", "45"))
+ROOT_USE_PCT = float(os.environ.get("ROOT_USE_PCT", "90"))
+DOCKER_USE_PCT = float(os.environ.get("DOCKER_USE_PCT", "85"))
+LOAD_MAX = float(os.environ.get("LOAD_MAX", "8"))
+FREE_MB = float(os.environ.get("FREE_MB", "80"))
+
+BAT = "/sys/class/power_supply/smb1360-battery"
+DOCKER_DIR = "/var/lib/docker"
+HISTORY = "/var/log/redmi2-health.log"
+
+C_RESET = "\033[0m"
+C_RED = "\033[31m"
+C_YEL = "\033[33m"
+C_GRN = "\033[32m"
+C_DIM = "\033[2m"
+
+
+def color_on():
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(text, level):
+    if not color_on():
+        return text
+    return {"ok": C_GRN, "warn": C_YEL, "bad": C_RED, "dim": C_DIM}.get(level, "") + text + C_RESET
+
+
+# ------------------------- 读取工具 -------------------------
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def read_int(path, default=None, scale=1):
+    v = read(path)
+    if v is None:
+        return default
+    try:
+        return int(v) / scale
+    except ValueError:
+        return default
+
+
+# ------------------------- 温度 -------------------------
+def temperatures():
+    """返回 [(名字, 摄氏度)]，优先 hwmon，其次 thermal_zone。"""
+    out = []
+    for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        name = read(os.path.join(h, "name")) or os.path.basename(h)
+        for t in sorted(glob.glob(os.path.join(h, "temp*_input"))):
+            val = read_int(t, scale=1000.0)
+            if val is None:
+                continue
+            label = read(t.replace("_input", "_label")) or os.path.basename(t).replace("_input", "")
+            out.append(("%s:%s" % (name, label), val))
+    if not out:
+        for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            val = read_int(os.path.join(z, "temp"), scale=1000.0)
+            if val is None:
+                continue
+            out.append((read(os.path.join(z, "type")) or os.path.basename(z), val))
+    return out
+
+
+def cpu_temp(temps):
+    """挑 CPU 相关的温度：名字里含 cpu 的取最大，否则取所有传感器最大。"""
+    cpu = [v for n, v in temps if "cpu" in n.lower()]
+    if cpu:
+        return max(cpu)
+    return max((v for _, v in temps), default=None)
+
+
+# ------------------------- 电池 -------------------------
+def battery():
+    d = {}
+    cap = read_int(os.path.join(BAT, "capacity"))
+    if cap is None:
+        return {}
+    d["capacity"] = cap
+    v = read_int(os.path.join(BAT, "voltage_now"), scale=1e6)
+    if v is not None:
+        d["voltage_v"] = round(v, 3)
+    c = read_int(os.path.join(BAT, "current_now"), scale=1000.0)
+    if c is not None:
+        d["current_ma"] = round(c, 1)
+    t = read_int(os.path.join(BAT, "temp"), scale=10.0)
+    if t is not None:
+        d["temp_c"] = round(t, 1)
+    for k in ("status", "health", "charge_type", "technology"):
+        val = read(os.path.join(BAT, k))
+        if val:
+            d[k] = val
+    for k in ("charge_full", "charge_now", "charge_full_design"):
+        val = read_int(os.path.join(BAT, k), scale=1e6)
+        if val is not None:
+            d[k + "_mah"] = round(val, 1)
+    return d
+
+
+# ------------------------- 内存 / zram -------------------------
+def memory():
+    info = {}
+    for line in (read("/proc/meminfo") or "").splitlines():
+        parts = line.split(":")
+        if len(parts) == 2:
+            key, val = parts[0].strip(), parts[1].strip().split()[0]
+            info[key] = int(val)
+    total = info.get("MemTotal", 0) / 1024.0
+    avail = info.get("MemAvailable", 0) / 1024.0
+    d = {
+        "total_mb": round(total, 1),
+        "available_mb": round(avail, 1),
+        "used_pct": round((total - avail) / total * 100, 1) if total else None,
+        "swap_total_mb": round(info.get("SwapTotal", 0) / 1024.0, 1),
+        "swap_free_mb": round(info.get("SwapFree", 0) / 1024.0, 1),
+    }
+    # zram 压缩收益
+    z = "/sys/block/zram0"
+    if os.path.isdir(z):
+        orig = read_int(os.path.join(z, "orig_data_size"), scale=1024.0 * 1024)
+        compr = read_int(os.path.join(z, "compr_data_size"), scale=1024.0 * 1024)
+        if orig is not None:
+            d["zram_orig_mb"] = round(orig, 1)
+            d["zram_compr_mb"] = round(compr, 1)
+            if compr:
+                d["zram_ratio"] = round(orig / compr, 2)
+    return d
+
+
+# ------------------------- 存储 -------------------------
+def docker_present():
+    """docker 真装过才算：光有 /var/lib/docker 目录不算（很多系统默认就建了）。"""
+    return (os.path.exists("/var/lib/docker/overlay2")
+            or os.path.exists("/etc/docker/daemon.json")
+            or shutil.which("dockerd") is not None)
+
+
+def storage(path):
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    total = st.f_blocks * st.f_frsize / 1e9
+    free = st.f_bavail * st.f_frsize / 1e9
+    used = total - free
+    return {
+        "total_gb": round(total, 2),
+        "used_gb": round(used, 2),
+        "free_gb": round(free, 2),
+        "use_pct": round(used / total * 100, 1) if total else None,
+    }
+
+
+# ------------------------- 负载 / 频率 / 看门狗 -------------------------
+def load():
+    d = {}
+    l = (read("/proc/loadavg") or "").split()
+    if len(l) >= 3:
+        d["load1"], d["load5"], d["load15"] = float(l[0]), float(l[1]), float(l[2])
+    up = read_int("/proc/uptime", scale=1)
+    if up is not None:
+        d["uptime_s"] = int(up)
+    freqs = []
+    for f in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq"):
+        v = read_int(f, scale=1000.0)  # kHz -> MHz
+        if v is not None:
+            freqs.append(v)
+    if freqs:
+        d["cpu_mhz_max"] = round(max(freqs), 0)
+        d["cpu_mhz_avg"] = round(sum(freqs) / len(freqs), 0)
+    return d
+
+
+def watchdog():
+    for w in sorted(glob.glob("/sys/class/watchdog/watchdog*")):
+        return {
+            "name": os.path.basename(w),
+            "identity": read(os.path.join(w, "identity")),
+            "timeout_s": read_int(os.path.join(w, "timeout")),
+            "state": read(os.path.join(w, "state")),
+            "pretimeout": read_int(os.path.join(w, "pretimeout")),
+        }
+    # 没注册成 /dev/watchdog 也可能是内核内建的 pm8916-wdt（只当系统复位源）
+    return {}
+
+
+def thermal_policy():
+    out = []
+    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+        t = read(os.path.join(z, "type")) or os.path.basename(z)
+        pol = read(os.path.join(z, "policy"))
+        if pol:
+            out.append((t, pol))
+    return out
+
+
+def dirty_pct():
+    txt = read("/proc/meminfo") or ""
+    d = {}
+    for line in txt.splitlines():
+        p = line.split(":")
+        if len(p) == 2:
+            d[p[0].strip()] = int(p[1].strip().split()[0])
+    dt = d.get("Dirty", 0) / 1024.0
+    return round(dt, 1)
+
+
+# ------------------------- 汇总 + 告警 -------------------------
+def collect():
+    temps = temperatures()
+    bat = battery()
+    mem = memory()
+    data = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "temps": temps,
+        "cpu_temp_c": cpu_temp(temps),
+        "battery": bat,
+        "memory": mem,
+        "root": storage("/"),
+        "docker": storage(DOCKER_DIR) if docker_present() else None,
+        "load": load(),
+        "watchdog": watchdog(),
+        "thermal_policy": thermal_policy(),
+        "dirty_mb": dirty_pct(),
+    }
+    return data
+
+
+def alerts(data):
+    """返回 [(级别, 文字)]，级别 warn/bad。"""
+    out = []
+    ct = data.get("cpu_temp_c")
+    if ct is not None:
+        if ct >= CPU_TEMP_C + 10:
+            out.append(("bad", "CPU 温度 %.1f°C（阈值 %.0f）" % (ct, CPU_TEMP_C)))
+        elif ct >= CPU_TEMP_C:
+            out.append(("warn", "CPU 温度 %.1f°C（阈值 %.0f）" % (ct, CPU_TEMP_C)))
+
+    bt = data["battery"].get("temp_c")
+    if bt is not None:
+        if bt >= BATT_TEMP_C + 5:
+            out.append(("bad", "电池温度 %.1f°C（阈值 %.0f）" % (bt, BATT_TEMP_C)))
+        elif bt >= BATT_TEMP_C:
+            out.append(("warn", "电池温度 %.1f°C（阈值 %.0f）" % (bt, BATT_TEMP_C)))
+
+    if data["battery"].get("health") == "Overheat":
+        out.append(("bad", "电池 health=Overheat"))
+
+    root = data.get("root") or {}
+    if root.get("use_pct") is not None:
+        if root["use_pct"] >= 95:
+            out.append(("bad", "根分区已用 %.1f%%（剩 %.2f GB）" % (root["use_pct"], root["free_gb"])))
+        elif root["use_pct"] >= ROOT_USE_PCT:
+            out.append(("warn", "根分区已用 %.1f%%（剩 %.2f GB）" % (root["use_pct"], root["free_gb"])))
+
+    dk = data.get("docker") or {}
+    if dk.get("use_pct") is not None and dk["use_pct"] >= DOCKER_USE_PCT:
+        out.append(("warn", "/var/lib/docker 所在分区已用 %.1f%%" % dk["use_pct"]))
+
+    mem = data["memory"]
+    if mem["available_mb"] < FREE_MB:
+        out.append(("bad", "可用内存仅 %.0f MB（阈值 %.0f）" % (mem["available_mb"], FREE_MB)))
+    elif mem["available_mb"] < FREE_MB * 2:
+        out.append(("warn", "可用内存 %.0f MB 偏低" % mem["available_mb"]))
+
+    l1 = data["load"].get("load1")
+    if l1 is not None and l1 >= LOAD_MAX:
+        out.append(("warn", "1 分钟负载 %.2f（阈值 %.0f）" % (l1, LOAD_MAX)))
+    return out
+
+
+def fmt_uptime(sec):
+    if sec is None:
+        return "?"
+    days, rem = divmod(int(sec), 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    return ("%dd " % days if days else "") + "%dh%dm" % (h, m)
+
+
+def bar(pct, width=20):
+    if pct is None:
+        return ""
+    filled = int(round(pct / 100.0 * width))
+    return "[" + "#" * filled + "." * (width - filled) + "]"
+
+
+def render(data):
+    lines = []
+    al = alerts(data)
+    worst = "bad" if any(a[0] == "bad" for a in al) else ("warn" if al else "ok")
+
+    lines.append(paint("红米 2 健康巡检  %s" % data["time"], "dim"))
+    lines.append("")
+
+    # 温度
+    temps = data["temps"]
+    ct = data.get("cpu_temp_c")
+    if ct is not None:
+        lvl = "bad" if ct >= CPU_TEMP_C + 10 else ("warn" if ct >= CPU_TEMP_C else "ok")
+        lines.append("温度    " + paint("CPU %.1f°C" % ct, lvl)
+                     + paint("   运行 %s" % fmt_uptime(data["load"].get("uptime_s")), "dim"))
+        rest = ["%s %.0f°C" % (n.split(":", 1)[-1], v) for n, v in temps
+                if "cpu" not in n.lower()]
+        if rest:
+            lines.append("        " + "  ".join(rest))
+    else:
+        lines.append("温度    读不到传感器")
+
+    # 电池
+    b = data["battery"]
+    if b:
+        lvl = "ok"
+        if b.get("temp_c") is not None and b["temp_c"] >= BATT_TEMP_C:
+            lvl = "warn"
+        chg = b.get("status", "?")
+        cur = b.get("current_ma")
+        cur_s = ("%+.0f mA" % cur) if cur is not None else "? mA"
+        lines.append("电池    " + paint("%d%%  %.2f V  %s  %s  温度 %s°C" % (
+            b.get("capacity", -1), b.get("voltage_v", 0), cur_s, chg,
+            b.get("temp_c", "?")), lvl))
+        extra = []
+        if b.get("health"):
+            extra.append("health=%s" % b["health"])
+        if b.get("charge_full_mah") and b.get("charge_full_design_mah"):
+            extra.append("设计 %d mAh / 当前 %d mAh" % (
+                b["charge_full_design_mah"], b["charge_full_mah"]))
+        if extra:
+            lines.append("        " + "  ".join(extra))
+    else:
+        lines.append("电池    读不到 smb1360-battery（驱动没加载？）")
+
+    # 内存
+    m = data["memory"]
+    lvl = "bad" if m["available_mb"] < FREE_MB else ("warn" if m["available_mb"] < FREE_MB * 2 else "ok")
+    lines.append("内存    " + paint("%s 已用 %.0f%%（可用 %.0f / %.0f MB）" % (
+        bar(m["used_pct"]), m["used_pct"] or 0, m["available_mb"], m["total_mb"]), lvl))
+    if m.get("swap_total_mb"):
+        z = ""
+        if m.get("zram_ratio"):
+            z = "  压缩比 %.2fx（%s -> %s MB）" % (m["zram_ratio"], m["zram_orig_mb"], m["zram_compr_mb"])
+        lines.append("swap    %.0f MB 总量，剩 %.0f MB%s" % (
+            m["swap_total_mb"], m["swap_free_mb"], z))
+    else:
+        lines.append("swap    " + paint("未启用（强烈建议开 zram，见 redmi2-optimize）", "warn"))
+
+    # 存储
+    r = data.get("root") or {}
+    lvl = "bad" if (r.get("use_pct") or 0) >= 95 else ("warn" if (r.get("use_pct") or 0) >= ROOT_USE_PCT else "ok")
+    lines.append("根分区  " + paint("%s 已用 %.1f%%（%.2f / %.2f GB，剩 %.2f GB）" % (
+        bar(r.get("use_pct")), r.get("use_pct") or 0, r.get("used_gb", 0),
+        r.get("total_gb", 0), r.get("free_gb", 0)), lvl))
+    if data.get("docker"):
+        dk = data["docker"]
+        lines.append("docker  %s 已用 %.1f%%（剩 %.2f GB）" % (
+            bar(dk["use_pct"]), dk["use_pct"], dk["free_gb"]))
+    else:
+        lines.append(paint("docker  未安装或 /var/lib/docker 不存在", "dim"))
+
+    # 负载
+    ld = data["load"]
+    if "load1" in ld:
+        lines.append("负载    %.2f %.2f %.2f    CPU %.0f MHz（均 %.0f）  脏页 %.1f MB" % (
+            ld["load1"], ld["load5"], ld["load15"],
+            ld.get("cpu_mhz_max", 0), ld.get("cpu_mhz_avg", 0), data.get("dirty_mb", 0)))
+
+    # 看门狗
+    w = data.get("watchdog") or {}
+    if w:
+        lines.append("看门狗  %s  timeout %ss  state=%s" % (
+            w.get("identity") or w.get("name"), w.get("timeout_s"), w.get("state")))
+    else:
+        lines.append(paint("看门狗  未找到 /sys/class/watchdog（pm8916-wdt 可能未启用）", "dim"))
+
+    # 热管理策略
+    tp = data.get("thermal_policy") or []
+    if tp:
+        lines.append(paint("温控策略  " + "  ".join("%s=%s" % (t, p) for t, p in tp[:4]), "dim"))
+
+    lines.append("")
+    if al:
+        for lv, msg in al:
+            lines.append(paint(("!! " if lv == "bad" else " * ") + msg, lv))
+    else:
+        lines.append(paint("一切正常", "ok"))
+    return "\n".join(lines), worst
+
+
+def append_history(data):
+    al = alerts(data)
+    worst = "bad" if any(a[0] == "bad" for a in al) else ("warn" if al else "ok")
+    b = data["battery"]
+    line = "%s\t%s\tcpu=%s\tbatt=%s%%/%sC\tmem_avail=%.0fMB\troot=%.1f%%\tload=%.2f\talerts=%d\n" % (
+        data["time"], worst,
+        ("%.0f" % data["cpu_temp_c"]) if data.get("cpu_temp_c") is not None else "?",
+        b.get("capacity", "?"), b.get("temp_c", "?"),
+        data["memory"]["available_mb"],
+        (data["root"] or {}).get("use_pct", 0) or 0,
+        data["load"].get("load1", 0),
+        len(al))
+    try:
+        with open(HISTORY, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def main():
+    args = sys.argv[1:]
+    data = collect()
+    if "--json" in args:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    if "--logfile" in args:
+        append_history(data)
+        return 0
+    if "--guard" in args:
+        al = alerts(data)
+        if al:
+            for lv, msg in al:
+                print("%s %s" % (lv.upper(), msg))
+            return 1
+        return 0
+    if "--watch" in args:
+        idx = args.index("--watch")
+        try:
+            interval = float(args[idx + 1]) if idx + 1 < len(args) else 5.0
+        except ValueError:
+            interval = 5.0
+        try:
+            while True:
+                data = collect()
+                txt, _ = render(data)
+                sys.stdout.write("\033[H\033[2J" if color_on() else "")
+                sys.stdout.write(txt + "\n")
+                sys.stdout.flush()
+                append_history(data)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+    txt, worst = render(data)
+    print(txt)
+    append_history(data)
+    return 0 if worst != "bad" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

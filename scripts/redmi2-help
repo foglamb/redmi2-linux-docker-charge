@@ -1,0 +1,13 @@
+#!/bin/sh
+# redmi2-help —— 打开内置使用说明
+# 内容在 /usr/share/doc/redmi2/README.md（纯文本 + Markdown 标记，不渲染也能读）
+set -eu
+
+DOC=/usr/share/doc/redmi2/README.md
+
+[ -f "$DOC" ] || { echo "找不到 $DOC（镜像可能不完整）" >&2; exit 1; }
+
+if [ -t 1 ] && command -v less >/dev/null 2>&1; then
+    exec less -R "$DOC"
+fi
+cat "$DOC"

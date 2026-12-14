@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-backup — 红米 2 系统备份 / 恢复 / 清理
+
+低内存 + 小 eMMC 的设备，最怕两件事：系统被改坏没得回滚、日志和镜像
+把根分区塞满。这个脚本覆盖这两点。
+
+子命令：
+  redmi2-backup save [名字]      把关键配置打包到 /boot/backups/（独立分区，
+                                 刷 rootfs 不会丢）或 /root/backups/
+  redmi2-backup list             列出已有备份
+  redmi2-backup show <名字>      看备份里有什么
+  redmi2-backup restore <名字>   把备份里的配置恢复回原位（先做一次快照）
+  redmi2-backup clean            清理：旧日志、apt 缓存、悬空镜像、旧备份
+  redmi2-backup df               df 汇总 + 最大的 10 个目录
+
+备份范围（都是"改坏了很难手写回来"的小文件）：
+  /etc/systemd/system/redmi2-*.service|timer
+  /etc/systemd/system/redmi2-*.service.d/ 等 drop-in
+  /etc/systemd/journald.conf.d/、/etc/sysctl.d/90-redmi2-*
+  /etc/modules-load.d/redmi2-*
+  /etc/NetworkManager/conf.d/90-redmi2-*、50-managed-ethernet.conf
+  /etc/ssh/sshd_config.d/
+  /etc/default/redmi2-*、/etc/fstab
+  /usr/local/sbin/redmi2-*、/usr/local/lib/umeko/
+  /etc/docker/daemon.json、/etc/docker/
+  /etc/systemd/timesyncd.conf.d/
+  以及 /etc/os-release、/proc/cmdline、`systemctl list-unit-files` 快照
+"""
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+# 测试用：给所有路径加前缀（生产环境不设，行为不变）
+SYSROOT = os.environ.get("REDMI2_SYSROOT", "").rstrip("/")
+
+
+def P(path):
+    return SYSROOT + path if SYSROOT else path
+
+
+BACKUP_DIRS = ["/boot/backups", "/root/backups"]
+PATTERNS = [
+    "/etc/systemd/system/redmi2-*",
+    "/etc/systemd/system/multi-user.target.wants/redmi2-*",
+    "/etc/systemd/system/timers.target.wants/redmi2-*",
+    "/etc/systemd/journald.conf.d/*",
+    "/etc/sysctl.d/90-redmi2-*",
+    "/etc/modules-load.d/redmi2-*",
+    "/etc/NetworkManager/conf.d/*",
+    "/etc/NetworkManager/NetworkManager.conf",
+    "/etc/ssh/sshd_config.d/*",
+    "/etc/ssh/sshd_config",
+    "/etc/default/redmi2-*",
+    "/etc/fstab",
+    "/etc/os-release",
+    "/etc/hostname",
+    "/usr/local/sbin/redmi2-*",
+    "/usr/local/lib/umeko/*",
+    "/etc/docker/daemon.json",
+    "/etc/docker/daemon.json.redmi2.bak",
+    "/etc/systemd/timesyncd.conf.d/*",
+    "/etc/systemd/timesyncd.conf",
+    "/etc/apt/sources.list.d/*",
+]
+
+C_RED = "\033[31m"
+C_YEL = "\033[33m"
+C_GRN = "\033[32m"
+C_DIM = "\033[2m"
+C_RESET = "\033[0m"
+
+
+def color(t, lvl):
+    if not (sys.stdout.isatty() and not os.environ.get("NO_COLOR")):
+        return t
+    return {"ok": C_GRN, "warn": C_YEL, "bad": C_RED, "dim": C_DIM}.get(lvl, "") + t + C_RESET
+
+
+def run(cmd, timeout=60):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stdout or r.stderr).strip()
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def pick_dir():
+    """优先 /boot（独立分区，刷 rootfs 不会丢），不存在则 /root。"""
+    for d in BACKUP_DIRS:
+        real = P(d)
+        if os.path.isdir(os.path.dirname(real)) and os.access(os.path.dirname(real), os.W_OK):
+            os.makedirs(real, exist_ok=True)
+            return d
+    return None
+
+
+def collect_files():
+    """返回**逻辑路径**（形如 /etc/foo），访问文件时再套 P()。
+
+    这样 tar 里的 arcname 永远是 etc/foo，跟 sysroot 无关；否则沙箱测试
+    时会把 /tmp/bk/etc/foo 打成 tmp/bk/etc/foo，恢复就写错地方。
+    """
+    out = []
+    for pat in PATTERNS:
+        for p in glob.glob(P(pat)):
+            if os.path.isfile(p) or os.path.islink(p):
+                logical = "/" + os.path.relpath(p, SYSROOT) if SYSROOT else p
+                out.append(logical)
+    seen = set()
+    res = []
+    for p in out:
+        if p not in seen:
+            seen.add(p)
+            res.append(p)
+    return res
+
+
+def snapshot_text():
+    lines = []
+    lines.append("== uname ==\n" + read(P("/proc/version")))
+    lines.append("== cmdline ==\n" + read(P("/proc/cmdline")))
+    lines.append("== uptime ==\n" + read(P("/proc/uptime")))
+    for title, cmd in [
+        ("systemctl list-unit-files", ["systemctl", "list-unit-files", "--no-pager"]),
+        ("nmcli device", ["nmcli", "device"]),
+        ("ip addr", ["ip", "addr"]),
+        ("ip route", ["ip", "route"]),
+        ("dpkg -l (top 300)", ["sh", "-c", "dpkg-query -W -f '${Package} ${Version}\\n' | head -300"]),
+    ]:
+        ok, out = run(cmd)
+        lines.append("== %s ==\n%s" % (title, out if ok else "(失败: %s)" % out))
+    return "\n\n".join(lines) + "\n"
+
+
+def cmd_save(args):
+    name = args[0] if args else time.strftime("backup-%Y%m%d-%H%M%S")
+    d = pick_dir()
+    if not d:
+        print("找不到可写的备份目录（/boot/backups 或 /root/backups）")
+        return 1
+    path = P(os.path.join(d, name + ".tar.gz"))
+    files = collect_files()
+    if not files:
+        print("没有可备份的文件")
+        return 1
+    try:
+        with tarfile.open(path, "w:gz") as tf:
+            for f in files:
+                try:
+                    tf.add(P(f), arcname=f.lstrip("/"))
+                except OSError as e:
+                    print("  跳过 %s：%s" % (f, e))
+            snap = snapshot_text().encode()
+            info = tarfile.TarInfo("SNAPSHOT.txt")
+            info.size = len(snap)
+            info.mtime = int(time.time())
+            import io
+            tf.addfile(info, io.BytesIO(snap))
+    except OSError as e:
+        print("打包失败：%s" % e)
+        return 1
+    size = os.path.getsize(path)
+    print("已保存：%s  (%d 个文件, %.1f KB)" % (path, len(files), size / 1024.0))
+    return 0
+
+
+def list_backups():
+    res = []
+    for d in BACKUP_DIRS:
+        for p in sorted(glob.glob(P(os.path.join(d, "*.tar.gz")))):
+            res.append((os.path.getmtime(p), p))
+    return sorted(res, reverse=True)
+
+
+def cmd_list():
+    bs = list_backups()
+    if not bs:
+        print("还没有备份。做一个：redmi2-backup save")
+        return 0
+    for mt, p in bs:
+        sz = os.path.getsize(p) / 1024.0
+        print("%s  %8.1f KB  %s" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)), sz, p))
+    return 0
+
+
+def find_backup(name):
+    for d in BACKUP_DIRS:
+        for cand in (P(os.path.join(d, name)), P(os.path.join(d, name + ".tar.gz"))):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def cmd_show(args):
+    if not args:
+        print("用法: redmi2-backup show <名字>")
+        return 1
+    p = find_backup(args[0])
+    if not p:
+        print("找不到备份 %s" % args[0])
+        return 1
+    try:
+        with tarfile.open(p) as tf:
+            for m in tf.getmembers():
+                print("%-8s %s" % (m.size, m.name))
+    except OSError as e:
+        print("打不开：%s" % e)
+        return 1
+    return 0
+
+
+def cmd_restore(args):
+    if not args:
+        print("用法: redmi2-backup restore <名字>")
+        return 1
+    p = find_backup(args[0])
+    if not p:
+        print("找不到备份 %s" % args[0])
+        return 1
+    # 先给当前状态做个快照，免得恢复错了回不去
+    print("先给当前状态做快照…")
+    from_restore = True
+    snapshot_name = "pre-restore-" + time.strftime("%Y%m%d-%H%M%S")
+    d = pick_dir()
+    if d:
+        snap_path = P(os.path.join(d, snapshot_name + ".tar.gz"))
+        try:
+            with tarfile.open(snap_path, "w:gz") as tf:
+                for f in collect_files():
+                    try:
+                        tf.add(P(f), arcname=f.lstrip("/"))
+                    except OSError:
+                        pass
+            print("  快照：%s" % snap_path)
+        except OSError as e:
+            print("  快照失败（继续恢复）：%s" % e)
+    restored = 0
+    failed = []
+    with tarfile.open(p) as tf:
+        for m in tf.getmembers():
+            if not m.isfile() or m.name == "SNAPSHOT.txt":
+                continue
+            target = P("/" + m.name)
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                f = tf.extractfile(m)
+                if f is None:
+                    continue
+                with open(target, "wb") as out:
+                    out.write(f.read())
+                os.chmod(target, m.mode)
+                restored += 1
+            except OSError as e:
+                failed.append((target, str(e)))
+    print("已恢复 %d 个文件" % restored)
+    for t, e in failed:
+        print("  失败 %s：%s" % (t, e))
+    print("建议接着执行：systemctl daemon-reload && systemctl restart NetworkManager")
+    return 0
+
+
+def cmd_clean(apply=False):
+    """清理项：每项都先算大小、再删；只删明确安全的东西。"""
+    items = []
+
+    def dir_size(p):
+        tot = 0
+        for root, dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    tot += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        return tot
+
+    # 1. apt 缓存
+    if os.path.isdir("/var/cache/apt/archives"):
+        items.append(("apt 缓存", "/var/cache/apt/archives",
+                      ["apt-get", "clean"]))
+    # 2. 旧内核模块（当前运行内核之外的 /lib/modules/*）
+    uname = os.uname().release
+    for d in glob.glob("/lib/modules/*"):
+        if os.path.basename(d) != uname and os.path.isdir(d):
+            items.append(("旧内核模块 %s" % os.path.basename(d), d, None))
+    # 3. journal（volatile 时只有 /run/log/journal；persistent 才有 /var/log/journal）
+    if os.path.isdir("/var/log/journal"):
+        items.append(("journal 日志", "/var/log/journal",
+                      ["journalctl", "--vacuum-size=64M"]))
+    # 4. 旧日志
+    oldlogs = []
+    for f in glob.glob("/var/log/*.log*"):
+        try:
+            if os.path.getmtime(f) < time.time() - 30 * 86400:
+                oldlogs.append(f)
+        except OSError:
+            pass
+    if oldlogs:
+        items.append(("30 天前的日志", oldlogs, None))
+    # 5. /tmp
+    if os.path.isdir("/tmp"):
+        items.append(("/tmp", "/tmp", ["sh", "-c", "find /tmp -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null || true"]))
+    # 6. docker 悬空镜像/停止容器日志（仅当装了 docker）
+    if shutil.which("docker"):
+        items.append(("docker 悬空镜像", "docker", ["docker", "image", "prune", "-f"]))
+        if os.path.isdir("/var/lib/docker/containers"):
+            items.append(("docker 容器日志", "/var/lib/docker/containers",
+                          ["sh", "-c", "find /var/lib/docker/containers -name '*-json.log' -exec truncate -s 0 {} +"]))
+    # 7. 备份保留最近 5 份
+    backups = list_backups()
+    if len(backups) > 5:
+        items.append(("旧备份（保留最近 5 份）", [p for _, p in backups[5:]], None))
+
+    if not items:
+        print("没有可清理的项。")
+        return 0
+
+    total = 0
+    print("%-34s %10s" % ("项目", "大小"))
+    for name, target, cmd in items:
+        if isinstance(target, str) and os.path.isdir(target):
+            sz = dir_size(target)
+        elif isinstance(target, list):
+            sz = 0
+            for p in target:
+                try:
+                    sz += os.path.getsize(p) if os.path.isfile(p) else dir_size(p)
+                except OSError:
+                    pass
+        else:
+            sz = 0
+        total += sz
+        print("%-34s %9.1f MB" % (name, sz / 1048576.0))
+    print("%-34s %9.1f MB" % ("合计", total / 1048576.0))
+    print()
+    if not apply:
+        print("以上是 dry-run。真正清理请加 --yes：redmi2-backup clean --yes")
+        return 0
+    print("开始清理…")
+    for name, target, cmd in items:
+        try:
+            if cmd:
+                ok, out = run(cmd)
+                print("  %-32s %s" % (name, "完成" if ok else "失败: %s" % out[:100]))
+            elif isinstance(target, list):
+                for p in target:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                print("  %-32s 已删除" % name)
+            elif os.path.isdir(target):
+                shutil.rmtree(target, ignore_errors=True)
+                print("  %-32s 已删除" % name)
+        except Exception as e:  # noqa: BLE001
+            print("  %-32s 出错: %s" % (name, e))
+    run(["sync"])
+    print("清理完成。")
+    return 0
+
+
+def cmd_df():
+    ok, out = run(["df", "-h"])
+    if ok:
+        print(out)
+    print()
+    roots = ["/var/lib/docker", "/usr", "/var/log", "/boot", "/root", "/tmp"]
+    sizes = []
+    for r in roots:
+        if not os.path.isdir(r):
+            continue
+        try:
+            r_ok, r_out = run(["du", "-sh", r], timeout=120)
+            if r_ok and r_out:
+                sizes.append((r_out.split()[0], r))
+        except Exception:  # noqa: BLE001
+            pass
+    if sizes:
+        print("主要目录占用：")
+        for s, r in sizes:
+            print("  %-8s %s" % (s, r))
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "list"
+    if cmd == "save":
+        return cmd_save(args[1:])
+    if cmd == "list":
+        return cmd_list()
+    if cmd == "show":
+        return cmd_show(args[1:])
+    if cmd == "restore":
+        return cmd_restore(args[1:])
+    if cmd == "clean":
+        return cmd_clean(apply="--yes" in args or "-y" in args)
+    if cmd == "df":
+        return cmd_df()
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

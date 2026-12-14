@@ -1,6 +1,9 @@
 [Unit]
 Description=Redmi 2 SMB1360 charge cap (float voltage 4.00V + auto stop at 80%)
+Documentation=file:///usr/share/doc/redmi2/README.md
 After=multi-user.target
+# 模块加载完、系统基本就绪后再动充电芯片
+Wants=systemd-modules-load.service
 
 [Service]
 Type=oneshot
@@ -8,6 +11,10 @@ Type=oneshot
 # 单元已在运行而跳过，周期性纠偏就永远不会执行。
 ExecStartPre=/sbin/modprobe smb1360
 ExecStartPre=/sbin/modprobe i2c-dev
+# 驱动 probe 后会异步跑 smb1360_delayed_hw_init()，它末尾会重新打开充电
+# （regmap_set_bits(CMD_CHG_REG, CMD_CHG_EN)，2 秒后执行）。先等它跑完，
+# 否则我们写的停充会被驱动覆盖。此命令会 sleep 6 秒。
+ExecStart=/usr/local/sbin/redmi2-charge-limit wait-settled
 # 浮充电压只在驱动 probe 时写一次（来自设备树的 4350），之后不会被内核覆盖；
 # 这里重复设置是为了兜住手动改动、电量计复位等异常情况。
 ExecStart=/usr/local/sbin/redmi2-charge-limit apply conservative

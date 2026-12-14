@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-svc — 红米 2 常用服务开/关入口
+
+为什么需要：这套镜像预装了一堆服务（webssh、CAN、触摸屏重载、USB gadget、
+充电限制、zram…），1GB 内存全开很紧。`redmi2-svc` 让开关一步到位，
+并且**把选择记住**（改 systemd enable 状态，重启后保持）。
+
+用法：
+  redmi2-svc list               列出所有可管理服务（状态/自启/说明）
+  redmi2-svc up NAME            启动并设为开机自启
+  redmi2-svc down NAME          停止并取消开机自启
+  redmi2-svc restart NAME       重启
+  redmi2-svc status NAME        详细状态 + 最近日志
+  redmi2-svc logs NAME          跟踪日志（journalctl -f）
+  redmi2-svc enable NAME        只设为自启（不立即启）
+  redmi2-svc disable NAME       只取消自启
+
+NAME 可用简写（见 ALIASES）。
+"""
+import os
+import subprocess
+import sys
+
+# name | unit | 是否默认自启 | 说明
+TABLE = """
+charge-limit|redmi2-charge-limit.service|yes|SMB1360 限充（4.0V + 80% 停充）
+charge-timer|redmi2-charge-limit.timer|yes|每 5 分钟纠偏限充状态
+zram|redmi2-zram.service|yes|zram 交换（低内存）
+noatime|redmi2-noatime.service|yes|根分区 noatime（延寿 eMMC）
+rtc-sync|redmi2-rtc-sync.timer|yes|定时把系统时间写回 RTC
+oom-priority|redmi2-oom-priority.service|yes|OOM 时优先保 sshd/dockerd
+ssh|ssh.service|yes|OpenSSH server（22）
+webssh|autowebssh.service|yes|网页终端（8888）
+modem-fw|umeko-modem-firmware.service|yes|从 modem 分区提取固件（红米2 上无效，固件已预置）
+usb-gadget|usb-gadget.service|yes|USB NCM 网卡 + 串口控制台
+ncm-serial|ncm-serial.service|yes|usb0 地址与 ttyGS0 免密 agetty
+autoresize|autoresize.service|yes|开机把根分区扩满 userdata
+rmi4|auto_rmi4_reload.service|yes|触摸屏驱动重载
+autocan|autocanup.service|yes|USB CAN 适配器拉起（没接 CAN 可关）
+docker|docker.service|no|Docker 守护进程（装完 docker 才有）
+docker-socket|docker.socket|no|docker socket 激活
+"""
+
+ALIASES = {
+    "charge": "charge-limit", "charging": "charge-limit", "limit": "charge-limit",
+    "timer": "charge-timer",
+    "ssh": "ssh", "webssh": "webssh", "web": "webssh",
+    "fw": "modem-fw", "firmware": "modem-fw", "modem": "modem-fw",
+    "usb": "usb-gadget", "gadget": "usb-gadget",
+    "ncm": "ncm-serial", "serial": "ncm-serial",
+    "resize": "autoresize", "touch": "rmi4", "can": "autocan",
+    "docker": "docker", "dockerd": "docker", "sock": "docker-socket",
+}
+
+C_RED = "\033[31m"
+C_YEL = "\033[33m"
+C_GRN = "\033[32m"
+C_DIM = "\033[2m"
+C_RESET = "\033[0m"
+
+
+def color(t, lvl):
+    if not (sys.stdout.isatty() and not os.environ.get("NO_COLOR")):
+        return t
+    return {"ok": C_GRN, "warn": C_YEL, "bad": C_RED, "dim": C_DIM}.get(lvl, "") + t + C_RESET
+
+
+def run(cmd, timeout=60):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stdout or r.stderr).strip()
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def rows():
+    out = []
+    for line in TABLE.strip().splitlines():
+        p = line.split("|")
+        if len(p) == 4:
+            out.append({"name": p[0], "unit": p[1], "default": p[2], "desc": p[3]})
+    return out
+
+
+def resolve(name):
+    n = ALIASES.get(name, name)
+    for r in rows():
+        if r["name"] == n or r["unit"] == n or r["unit"] == n + ".service":
+            return r
+    return None
+
+
+def unit_exists(unit):
+    return run(["systemctl", "cat", unit])[0]
+
+
+def active(unit):
+    s = run(["systemctl", "is-active", unit])[1]
+    return s or "unknown"
+
+
+def enabled(unit):
+    s = run(["systemctl", "is-enabled", unit])[1]
+    return s or "unknown"
+
+
+def zh_state(s):
+    return {"active": "运行中", "inactive": "已停止", "failed": "失败",
+            "activating": "启动中", "deactivating": "停止中"}.get(s, s)
+
+
+def zh_enabled(s):
+    return {"enabled": "自启", "disabled": "不自启", "static": "静态",
+            "masked": "已屏蔽", "indirect": "间接"}.get(s, s)
+
+
+def cmd_list():
+    print("%-14s %-10s %-8s %-8s %s" % ("名字", "状态", "自启", "默认", "说明"))
+    print("-" * 78)
+    for r in rows():
+        u = r["unit"]
+        if not unit_exists(u):
+            print("%-14s %-10s %-8s %-8s %s" % (
+                r["name"], color("未安装", "dim"), "-", "-", color(r["desc"], "dim")))
+            continue
+        a = active(u)
+        e = enabled(u)
+        lvl = "ok" if a == "active" else ("bad" if a == "failed" else "dim")
+        print("%-14s %-10s %-8s %-8s %s" % (
+            r["name"], color(zh_state(a), lvl), zh_enabled(e), r["default"], r["desc"]))
+    return 0
+
+
+def need(args):
+    if not args:
+        print("缺少服务名。看列表：redmi2-svc list")
+        sys.exit(1)
+    r = resolve(args[0])
+    if not r:
+        print("未知服务：%s。看列表：redmi2-svc list" % args[0])
+        sys.exit(1)
+    if not unit_exists(r["unit"]):
+        print("%s（%s）未安装" % (r["name"], r["unit"]))
+        sys.exit(1)
+    return r
+
+
+def cmd_up(args):
+    r = need(args)
+    ok, out = run(["systemctl", "enable", "--now", r["unit"]])
+    print("%s: %s%s" % (r["name"], "已启动并设为自启" if ok else "失败", "" if ok else "：" + out))
+    return 0 if ok else 1
+
+
+def cmd_down(args):
+    r = need(args)
+    ok, out = run(["systemctl", "disable", "--now", r["unit"]])
+    print("%s: %s%s" % (r["name"], "已停止并取消自启" if ok else "失败", "" if ok else "：" + out))
+    return 0 if ok else 1
+
+
+def cmd_restart(args):
+    r = need(args)
+    ok, out = run(["systemctl", "restart", r["unit"]])
+    print("%s: %s%s" % (r["name"], "已重启" if ok else "失败", "" if ok else "：" + out))
+    return 0 if ok else 1
+
+
+def cmd_status(args):
+    r = need(args)
+    a = active(r["unit"])
+    e = enabled(r["unit"])
+    print("服务   : %s (%s)" % (r["name"], r["unit"]))
+    print("状态   : %s / %s" % (zh_state(a), zh_enabled(e)))
+    print("说明   : %s" % r["desc"])
+    ok, out = run(["systemctl", "status", "--no-pager", "-n", "15", r["unit"]])
+    print()
+    print(out)
+    return 0
+
+
+def cmd_logs(args):
+    r = need(args)
+    os.execvp("journalctl", ["journalctl", "-u", r["unit"], "-f", "-n", "50"])
+    return 0
+
+
+def cmd_enable(args):
+    r = need(args)
+    ok, out = run(["systemctl", "enable", r["unit"]])
+    print("%s: %s" % (r["name"], "已设为自启" if ok else "失败：" + out))
+    return 0 if ok else 1
+
+
+def cmd_disable(args):
+    r = need(args)
+    ok, out = run(["systemctl", "disable", r["unit"]])
+    print("%s: %s" % (r["name"], "已取消自启" if ok else "失败：" + out))
+    return 0 if ok else 1
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "list"
+    rest = args[1:]
+    table = {
+        "list": lambda: cmd_list(),
+        "ls": lambda: cmd_list(),
+        "up": lambda: cmd_up(rest),
+        "start": lambda: cmd_up(rest),
+        "down": lambda: cmd_down(rest),
+        "stop": lambda: cmd_down(rest),
+        "restart": lambda: cmd_restart(rest),
+        "status": lambda: cmd_status(rest),
+        "logs": lambda: cmd_logs(rest),
+        "enable": lambda: cmd_enable(rest),
+        "disable": lambda: cmd_disable(rest),
+    }
+    fn = table.get(cmd)
+    if not fn:
+        print(__doc__)
+        return 1
+    return fn()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -16,9 +16,15 @@
 | 需求 | 处理方式 |
 | --- | --- |
 | Docker 能跑 | 镜像自带 overlay/veth/bridge/nf_tables/xt_* 模块，装 docker-ce 即可 |
-| 内存只有 1~2GB | zram 1.5G + 限制日志 + 不跑图形界面 |
-| 长期插电不鼓包 | SMB1360 浮充电压压到 4.00V（约 75~80%）+ 到 80% 停充、掉到 75% 恢复 |
+| 内存只有 1~2GB | zram（≈50% 内存，zstd）+ journald 内存化 + 关无用定时器 + dockerd 自身限内存 |
+| 长期插电不鼓包 | SMB1360 浮充压到 4.00V + 80% 停充/75% 恢复 + **45°C 高温强制停充** + 硬件看门狗 |
 | WiFi 可用 | 离线注入 wcnss/prima 固件到 `/usr/lib/firmware`（原包自动提取在 wt88047 上失效） |
+| 长期无人值守 | PM8916 硬件看门狗（卡死 30 秒自动复位）+ 健康巡检 timer + 一键备份/回滚 |
+
+**这个包直接刷**（已把上述全部预置进 rootfs，刷完即生效、无需联网）：
+`out/umeko-flash-wt88047-v2.1-injected.zip` → 解压 → `bash flash.sh`
+
+刷完登录后只需三步：`passwd` 改密码 → `nmtui` 配 WiFi → `redmi2-net fix-wifi && redmi2-net ntp`。
 
 ---
 
@@ -115,40 +121,71 @@ python3 scripts/img2simg.py ./rootfs-injected.raw ./rootfs.img
 
 ---
 
-## 4. 装 Docker 与低内存调优
+## 4. 装好之后：三条命令把机器调成"能长期跑"
 
-开机联网后：
+镜像里已经预置了以下工具（都在 `PATH` 里，`redmi2-` 前缀）：
 
-```bash
-sudo /usr/local/sbin/redmi2-install-docker
-```
+| 命令 | 作用 |
+| --- | --- |
+| `redmi2-health` | 一屏巡检温度/电池/内存/分区/负载/看门狗；`--watch 5` 刷新，`--json` 机器读 |
+| `redmi2-optimize` | 低内存与 eMMC 调优，`apply` / `status` / `revert` 逐项可回滚 |
+| `redmi2-charge-limit` | 限充控制，`check` / `auto` / `apply` / `restore` |
+| `redmi2-net` | `fix-wifi` 关省电、`ntp` 国内时间源、`info` 看所有登录地址 |
+| `redmi2-svc` | 服务开关（`list`/`up`/`down`），1GB 机型按需关服务 |
+| `redmi2-backup` | `save`/`restore`/`clean`，备份到独立 /boot 分区 |
+| `redmi2-help` | 手机上的完整使用说明 |
 
-脚本做的事：
-
-- 加 Docker 官方 apt 源（arm64 noble），装 `docker-ce`、`containerd.io`、`compose`、`buildx`
-- `modprobe` 并持久化 overlay / br_netfilter / nf_tables / veth / bridge
-- `sysctl`：`ip_forward=1`、`vm.overcommit_memory=1`
-- zram 用 zstd，占内存 75%（2GB 机器约 1.5GB 交换，比 eMMC swap 快一个量级）
-- `daemon.json`：`overlay2`、日志 `local` 驱动 5MB×2（默认 json-file 会把 8GB 盘写满）、`live-restore`
-- `umeko` 加入 docker 组（重登生效）
-
-验证：
+### 装 Docker
 
 ```bash
-docker info | grep -E 'Storage Driver|Cgroup|Total Memory'
-docker run --rm hello-world
+sudo bash /usr/local/sbin/redmi2-install-docker          # 官方源
+sudo MUDA=1 bash /usr/local/sbin/redmi2-install-docker   # 国内镜像源
+sudo redmi2-optimize apply                               # 给 dockerd 加内存上限
 ```
 
-**1GB 机型的现实预期**：能同时跑 2~3 个小容器（alpine 基础、单进程服务），
-别指望跑带数据库+前端的一整套。2GB 版本（2014813 等）宽裕些。
-镜像层会吃空间，建议：
+脚本产出的 `daemon.json` 关键项（都有理由，不是堆参数）：
 
-```bash
-# 把 docker 数据放 SD 卡（可选，卡慢但省 eMMC）
-sudo systemctl stop docker
-sudo mkdir -p /mnt/sd/docker && sudo mount /dev/mmcblk1p1 /mnt/sd
-# /etc/docker/daemon.json 里 "data-root": "/mnt/sd/docker"
+| 项 | 值 | 为什么 |
+| --- | --- | --- |
+| `storage-driver` | `overlay2` **显式写** | Docker 29+ 全新安装默认 containerd image store，每个镜像存压缩+解压两份，8GB eMMC 受不了 |
+| `log-driver` | `local` 5m×2 | `json-file` 默认**不轮转**，是撑爆小盘的头号原因；`local` 还自带压缩 |
+| `live-restore` | `true` | daemon 重启/升级时容器继续跑 |
+| `default-address-pools` | 172.30.0.0/16 | 避开常见 172.17/18 冲突 |
+| `registry-mirrors` | `MUDA=1` 时启用 | 直连 `registry-1.docker.io` 在国内经常 `Client.Timeout` |
+
+### 低内存调优（`redmi2-optimize apply` 做了什么）
+
+| 项 | 动作 | 收益 |
+| --- | --- | --- |
+| `zram` | ≈50% 内存的 zram 交换，zstd，优先级 100 | 1GB 跑 Docker 必须有 swap；zram 不写 eMMC（内核没开 `ZRAM_WRITEBACK`） |
+| `swappiness` | 有 zram 时 `vm.swappiness=100` + 脏页回写参数 | 换到 zram 好过丢 page cache；脏页别攒着一次写盘 |
+| `journald` | `Storage=volatile`，上限 64M | journald 是后台最大持续写盘者 |
+| `noatime` | remount 根分区 `noatime` | 读文件不再写 inode 时间戳（根是 cmdline 挂的，fstab 改不了，所以用 remount） |
+| `fstrim` | 确保每周 fstrim | eMMC 垃圾回收 |
+| `watchdog` | `RuntimeWatchdogSec=30s` | PM8916 硬件看门狗，内核 `PM8916_WATCHDOG=y` 已内建，上限 127s；卡死 30 秒自动复位 |
+| `trim` | 停 apt-daily / man-db / motd-news / wait-online | 少写盘、少唤醒、启动快约 1 分钟 |
+| `docker-limit` | dockerd `MemoryHigh=128M`/`Max=192M`、`OOMScoreAdjust=-500` | 防止 dockerd 把系统拖死；OOM 时先杀容器 |
+| `oomscore` | sshd `-500`、journald `-100` | 内存见底时保住远程登录 |
+
+**1GB 机型的现实预期**：能同时跑 2~3 个 alpine 级小容器，别指望数据库+前端一整套。
+每个容器都要 `mem_limit`，例如：
+
+```yaml
+services:
+  app:
+    image: xxx
+    restart: unless-stopped
+    mem_limit: 128m
+    memswap_limit: 192m   # 溢出可以用 zram
+    cpus: 0.5
 ```
+
+**关于 earlyoom**：不建议装。本机 `CONFIG_PSI=y`、cgroup v2 齐全，但 systemd-oomd
+只对设了 `ManagedOOMMemoryPressure=kill` 的单元生效（默认不含容器），要覆盖容器得
+额外写 slice drop-in；而 `redmi2-optimize` 的 dockerd 内存上限 + OOM 优先级
+已经覆盖了主要风险，少装一个常驻进程更适合 1GB 机器。
+
+**关于 swap 放 SD 卡**：不推荐。SD 卡随机写比 eMMC 更差、更易坏，反向操作。
 
 ---
 
@@ -181,8 +218,14 @@ sudo mkdir -p /mnt/sd/docker && sudo mount /dev/mmcblk1p1 /mnt/sd
 | `balanced` | 4.10V | 约 85% | 每天用、偶尔拔 |
 | `stock` | 4.35V | 100% | 恢复原厂 |
 
-再加一层：电量 ≥80% 时先置 `0x07 bit2` 关掉自动再充，再清 `0x42 bit1` 停充；
-降到 ≤75% 重新开充。形成 75~80% 的循环，而不是一直顶在 100%。
+再加两层保护：
+
+1. **电量迟滞**：≥80% 时先置 `0x07 bit2` 关掉自动再充，再清 `0x42 bit1` 停充；
+   降到 ≤75% 重新开充。形成 75~80% 的循环，而不是一直顶在 100%。
+2. **温度联动**（优先级高于电量）：电池温度 ≥45°C（与设备树软件 JEITA 的
+   warm 阈值一致）立刻停充 + 关自动再充 + 浮充降到 3.90V；回落到 40°C 以下
+   才恢复正常策略。驱动把 JEITA 调到 4000mV/600mA 只是"限"不是"停"，
+   所以这里自己停更保险。长期插电最怕的就是"满电 + 发热"叠加。
 
 > 为什么不是简单地"清掉 CMD_CHG_EN 就完事"：设备树的自动再充阈值是 95%，芯片会在
 > 电量回落到 95% 时自行恢复充电。停充必须同时关掉这条硬件路径，否则所谓"停充"
@@ -196,6 +239,14 @@ sudo mkdir -p /mnt/sd/docker && sudo mount /dev/mmcblk1p1 /mnt/sd
 | 设备树 `float-voltage-mv=4350`、`fg-auto-recharge-soc=95`、`rsense-10mohm` | 从 v2.0 镜像的 dtb 二进制解出 | ✅ 已解析实物 |
 | `0x07 bit2` 可关自动再充 | 驱动按 `qcom,recharge-disabled` 置该位 | ⚠️ 源码推断，**未在真机验证** |
 | 清 `0x42 bit1` 能真正停充 | 驱动 `hw_init` 用 `regmap_set_bits` 使能 | ⚠️ **未在真机验证** |
+| probe 后 2 秒驱动会重新开充电 | `smb1360.c:1792` `schedule_delayed_work(..., 2000ms)` → `smb1360_delayed_hw_init()` 末尾 `regmap_set_bits(CMD_CHG_REG, CMD_CHG_EN)` | ✅ 已核对源码；服务已加 `wait-settled` 等 6 秒避开 |
+| 主线 smb1360 没有任何充电上限接口 | 6.12.1/7.3/7.4-rc1 三个分支 `smb1360.c` md5 相同，仅注册 `get_property` | ✅ 已核对源码 |
+| 电池温度可读 | `/sys/class/power_supply/smb1360-battery/temp`（0.1°C） | ✅ 与驱动属性表一致 |
+
+> **为什么必须做 `wait-settled`**：驱动 probe 后 2 秒会异步跑
+> `smb1360_delayed_hw_init()`，它末尾会 `regmap_set_bits(CMD_CHG_REG, CMD_CHG_EN)`
+> **重新打开充电**。如果我们的服务比它先停充，几秒后就会被它覆盖。
+> 服务现在先等 6 秒再操作，5 分钟 timer 再兜底一次。
 
 因为没在真机上跑过，脚本做了两层保险：`auto` 每 5 分钟由 timer 重跑一次，
 即便某条路径被芯片自己改写也会被纠回。真机到手后建议先跑：
@@ -211,6 +262,7 @@ sudo redmi2-charge-limit apply conservative   # 4.00V
 sudo redmi2-charge-limit auto                 # 按电量停充/恢复（timer 每 5 分钟自动跑同一服务）
 sudo redmi2-charge-limit check                # 看实际电压/电流/电量/温度
 sudo redmi2-charge-limit disable-auto-recharge  # 只关芯片自动再充（调试用）
+HOT=40 sudo redmi2-charge-limit auto     # 把高温阈值临时降到 40°C，验证温度联动会真的停充
 sudo redmi2-charge-limit enable-auto-recharge   # 恢复
 sudo redmi2-charge-limit restore              # 回原厂（4.35V + 开充电 + 开自动再充）
 ```
@@ -272,11 +324,14 @@ MQTT、内网 DNS、Klipper 上位机、定时任务），不是桌面替代品�
 ## 8. 测试
 
 ```bash
-python3 tests/test_charge_limit.py   # 33 项
-python3 tests/test_img2simg.py       # 32 项
+python3 tests/test_charge_limit.py   # 49 项：限充 + 温度联动
+python3 tests/test_img2simg.py       # 32 项：sparse 打包
+python3 tests/test_optimize.py       # 76 项：优化/备份/健康巡检/服务/网络
 ```
 
-- `test_charge_limit.py`：用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 33 项断言，
+共 **157 项断言，全部通过**。
+
+- `test_charge_limit.py`：用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 49 项断言，
   覆盖档位切换、迟滞停充/恢复、只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、
   自动再充 bit 的开关与恢复、`check` 输出数值等，不接触真实硬件。
 - `test_img2simg.py`：8 种边界镜像（全零、全非零、长零夹非零、末尾全零、末尾非整块…），
@@ -285,3 +340,25 @@ python3 tests/test_img2simg.py       # 32 项
 > 这个测试是补上一个真实事故的：早期版本按循环次数当块计数，合并连续零块时一次迭代
 > 消耗多块，最终 sparse 声明 524,288 块却写了 951,279 块，**fastboot 会直接拒绝刷写**。
 > 当时的往返测试只用了孤立单零块，恰好绕过了该分支。
+
+- `test_optimize.py`：用 `REDMI2_SYSROOT` 把 `/etc`、`/sys`、`/proc` 重定向到临时
+  沙箱，验证 `redmi2-optimize` 的 apply / 幂等 / revert 不留残余、`redmi2-backup`
+  的 save→破坏→restore 内容与权限都还原、`redmi2-health` 的全部告警阈值与渲染分支。
+  另外覆盖了两个真实 bug：
+  1. 备份 tar 内路径曾带上 sysroot 前缀（`tmp/bk/etc/...`），恢复会写错位置；
+  2. `mask` 曾用 `mkdir`，得到的**目录**而不是指向 `/dev/null` 的符号链接，
+     systemd 不认，apt-daily 在 socket 激活时仍会被拉起。
+
+---
+
+## 9. 这一版新增了什么（相对 v2.0 原包）
+
+| 类别 | 内容 |
+| --- | --- |
+| 预置到镜像 | 8 个脚本、5 个 systemd 单元、43 个固件文件、完整中文说明 |
+| 充电安全 | 温度联动（≥45°C 停充 + 降 3.9V）；避开驱动 probe 后 2 秒重新开充电的窗口 |
+| 低内存 | zram、swappiness、journald 内存化、dockerd 限内存、OOM 优先级 |
+| eMMC 延寿 | noatime、fstrim、关无用定时器、日志轮转 |
+| 无人值守 | PM8916 硬件看门狗 30s、健康巡检 timer、一键备份/回滚、服务开关 |
+| 网络 | 关 WiFi 省电、国内 NTP、登录地址一览 |
+| Docker | 显式 overlay2、日志轮转、国内镜像源、compose 冒烟测试 |

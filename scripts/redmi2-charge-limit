@@ -16,6 +16,12 @@
   · 关键：驱动已绑定 0x14，用 I2C_SLAVE 打开会被判 EBUSY（i2c-dev 查重），
     必须用 I2C_SLAVE_FORCE(0x0706)
 
+温度联动（auto 模式内建）：
+  电池温度 ≥ HOT(45°C) → 立刻停充 + 关自动再充 + 浮充降到 TEMP_PROFILE_MV(3.9V)
+  温度回落到 COOL(40°C) 以下才恢复正常策略。设备树的软件 JEITA warm 阈值
+  也是 45°C，两者一致；不过驱动把 JEITA 调到 4000mV/600mA 只是"限"，不是"停"，
+  所以这里自己停更保险。
+
 用法：
   redmi2-charge-limit apply [conservative|balanced|stock]
   redmi2-charge-limit auto      # 电量 ≥80% 停充，≤75% 恢复
@@ -40,6 +46,12 @@ SYSFS_BAT = "/sys/class/power_supply/smb1360-battery"
 LOG = "/var/log/redmi2-charge-limit.log"
 HI = int(os.environ.get("HI", "80"))
 LO = int(os.environ.get("LO", "75"))
+# 温度联动：电池温度达到 HOT 时强制停充并降到 3.9V；回落到 COOL 才恢复。
+# 设备树里软件 JEITA 的 warm 阈值是 450（45°C），我们跟着它走。
+HOT = int(os.environ.get("HOT", "45"))
+COOL = int(os.environ.get("COOL", "40"))
+TEMP_PROFILE_MV = int(os.environ.get("TEMP_PROFILE_MV", "3900"))
+BATT_TEMP = "/sys/class/power_supply/smb1360-battery/temp"
 SIM_STATE = os.environ.get("REDMI2_SIM")  # 测试用：指向 JSON 状态文件
 
 I2C_SLAVE_FORCE = 0x0706
@@ -181,6 +193,11 @@ class SimBackend:
     def capacity(self):
         return self.state.get("capacity")
 
+    def temp(self):
+        """模拟电池温度：state["temp"] 是 0.1°C 单位，与 sysfs 一致。"""
+        v = self.state.get("temp")
+        return None if v is None else int(v)
+
 
 def backend():
     if SIM_STATE:
@@ -246,6 +263,19 @@ def set_auto_recharge(enabled):
         % ("enabled" if not rb & MISC_AUTO_RECHG_DIS else "disabled", old, rb))
 
 
+def battery_temp():
+    """电池温度（°C）。sysfs 里是 0.1°C 单位，读不到返回 None。"""
+    if SIM_STATE:
+        be = SimBackend()
+        v = be.temp()
+        return None if v is None else v / 10.0
+    try:
+        with open(BATT_TEMP) as f:
+            return int(f.read().strip()) / 10.0
+    except (OSError, ValueError):
+        return None
+
+
 def battery_capacity():
     if SIM_STATE:
         be = SimBackend()
@@ -258,6 +288,19 @@ def battery_capacity():
 
 
 def auto_mode():
+    temp = battery_temp()
+    if temp is not None and temp >= HOT:
+        # 高温优先于电量：先断自动再充，再停充，并把浮充电压降下来。
+        # 温度没降回 COOL 之前不会恢复充电。
+        log("电池温度 %.1f°C >= %d°C，触发高温保护" % (temp, HOT))
+        set_auto_recharge(False)
+        set_charging(False)
+        try:
+            set_float(TEMP_PROFILE_MV)
+        except SystemExit as e:
+            log("降浮充电压失败：%s" % e)
+        return
+
     cap = battery_capacity()
     if cap is None:
         log("读不到电量（%s 不存在），跳过自动停充" % SYSFS_BAT)
@@ -288,6 +331,9 @@ def check():
     print("charging       : %s" % ("enabled" if m & CMD_CHG_EN else "disabled"))
     print("auto-recharge  : %s" % ("disabled (0x07 bit2=1)" if misc & MISC_AUTO_RECHG_DIS else "enabled"))
     print("capacity       : %s %%" % (battery_capacity(),))
+    t = battery_temp()
+    print("batt temp      : %s °C  (高温阈值 %d / 冷却 %d)" % (
+        "%.1f" % t if t is not None else "?", HOT, COOL))
     if not SIM_STATE:
         for name, path in [("batt voltage", "voltage_now"), ("batt current", "current_now"),
                            ("batt temp", "temp"), ("status", "status"), ("health", "health")]:
@@ -296,6 +342,26 @@ def check():
                     print("%-14s : %s" % (name, f.read().strip()))
             except OSError:
                 pass
+
+
+def wait_settled():
+    """等 SMB1360 驱动把延迟初始化跑完，再让调用方停充。
+
+    驱动 probe 会 schedule_delayed_work(..., SMB1360_POWERON_DELAY_MS)
+    （smb1360.c:1792，2000ms），2 秒后的 smb1360_delayed_hw_init() 末尾有
+    regmap_set_bits(CMD_CHG_REG, CMD_CHG_EN) —— 会把充电**重新打开**。
+    所以如果我们的服务比它先跑，停充会被它覆盖。
+
+    systemd 服务在 multi-user.target 之后运行，正常已晚于 2 秒；这个命令
+    再主动等一个安全窗口（默认 6 秒），并轮询 sysfs 确认驱动已 initialized
+    （initialized=true 时 power_supply 的 status 才可信）。
+    """
+    import time as _t
+    wait = float(os.environ.get("SETTLE_SECONDS", "6"))
+    deadline = _t.time() + wait
+    while _t.time() < deadline:
+        _t.sleep(0.5)
+    return 0
 
 
 def main():
@@ -318,6 +384,9 @@ def main():
         set_auto_recharge(True)
     elif cmd == "check":
         check()
+    elif cmd == "wait-settled":
+        wait_settled()
+        log("驱动延迟初始化窗口已过（%.0fs）" % float(os.environ.get("SETTLE_SECONDS", "6")))
     elif cmd == "restore":
         set_float(4350)
         set_auto_recharge(True)

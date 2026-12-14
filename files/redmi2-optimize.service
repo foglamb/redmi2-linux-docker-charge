@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply Redmi 2 low-memory / eMMC longevity tuning at boot
+Documentation=file:///usr/share/doc/redmi2/README.md
+After=local-fs.target systemd-modules-load.service
+Before=multi-user.target docker.service
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 只做 drop-in 之外的"运行期"动作：sysctl 已由 /etc/sysctl.d 生效，
+# 这里主要兜底 zram（systemd 单元本身也会拉起它）并重放一次 swappiness。
+# 脚本幂等，重复跑没有副作用；任何单项失败都不会让退出码非 0。
+ExecStart=/usr/local/bin/redmi2-optimize apply
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

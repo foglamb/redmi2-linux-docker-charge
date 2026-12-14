@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-optimize — 红米 2 (wt88047) 长期在线 / 低内存 / eMMC 延寿调优
+
+设计原则：**只新增自己的独立文件，不覆盖系统原有配置**。每一项要么是
+drop-in（`*.conf` / `conf.d/*.conf`），要么是幂等的一次性服务；随时
+`revert` 一次撤干净。写之前先检测设备是否真有对应接口，没有就跳过。
+
+子命令：
+  redmi2-optimize apply            应用全部（可重复执行）
+  redmi2-optimize apply zram,journald   只应用指定项
+  redmi2-optimize status           逐项显示当前状态
+  redmi2-optimize revert           撤销全部
+
+优化项：
+  zram         zram 交换（≈50% 内存，zstd，优先级 100）。1GB 机型给 ~512MB，
+               比拿 eMMC 当 swap 强得多，也减少闪存写入。
+  swappiness   有 swap 时 vm.swappiness=100（内核推荐：换到 zram 好过丢 page cache），
+               外加脏页回写参数，避免突发大量写盘。
+  journald     日志放内存（Storage=volatile，上限 64M），大幅减少 eMMC 写入。
+  noatime      remount 根分区加 noatime（每次读文件不再写 inode 时间戳）。
+  fstrim       确保每周 fstrim.timer 启用（eMMC 垃圾回收）。
+  rtc          定时把系统时间写回 RTC（设备树有 qcom,pm8941-rtc）。
+  docker-limit 给 dockerd 自身设 memory/CPU 上限，防止它拖垮系统（需已装 docker）。
+  oomscore     dockerd / journald 的 oom_score_adj 调低，OOM 时优先杀容器进程
+               而不是守护进程；并给 sshd 设保护分，保证还能远程进来。
+  watchdog     启用 PM8916 硬件看门狗（RuntimeWatchdogSec=30s）：卡死 30 秒
+               后自动复位。内核 PM8916_WATCHDOG=y 已内建。
+  trim         停用 apt-daily / man-db / motd-news / NetworkManager-wait-online
+               这些长期在线用不到的任务（少写盘、快约 1 分钟启动）。
+
+安全：任何一项失败只打印警告并继续，退出码始终为 0，避免拖累开机。
+"""
+import glob
+import os
+import subprocess
+import sys
+
+# 测试用：给所有路径加前缀，并把 systemctl 调用变成 no-op（dry-run）。
+# 生产环境不设这个变量，行为完全不变。
+SYSROOT = os.environ.get("REDMI2_SYSROOT", "").rstrip("/")
+DRY_RUN = bool(SYSROOT)
+
+
+def P(path):
+    return SYSROOT + path if SYSROOT else path
+
+
+DROPIN_DIR = "/etc/systemd/system.conf.d"
+JOURNALD_DIR = "/etc/systemd/journald.conf.d"
+SYSCTL_DIR = "/etc/sysctl.d"
+DOCKER_DROPIN = "/etc/systemd/system/docker.service.d"
+ZRAM_SWAP_UNIT = "/etc/systemd/system/redmi2-zram.service"
+ZRAM_SWAP_SCRIPT = "/usr/local/sbin/redmi2-zram-setup"
+
+M_SWAPPINESS = "90-redmi2-memory.conf"
+M_JOURNALD = "90-redmi2.conf"
+M_NOATIME_UNIT = "redmi2-noatime.service"
+M_FSTRIM_ENABLED = "fstrim.timer"
+M_RTC_SERVICE = "redmi2-rtc-sync.service"
+M_RTC_TIMER = "redmi2-rtc-sync.timer"
+M_DOCKER_LIMIT = "10-redmi2-limit.conf"
+M_OOM_SERVICE = "redmi2-oom-priority.service"
+M_WATCHDOG_CONF = "10-watchdog.conf"
+M_TRIM_SERVICES = ["apt-daily.timer", "apt-daily-upgrade.timer", "man-db.timer",
+                   "motd-news.timer", "NetworkManager-wait-online.service"]
+M_TRIM_STATE = "/etc/redmi2-optimize-trim.state"
+
+# ------------------------- 基础工具 -------------------------
+def run(cmd, timeout=30):
+    if DRY_RUN and cmd and cmd[0] == "systemctl":
+        return True, "(dry-run)"
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode == 0, (r.stdout or r.stderr).strip()
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def write_file(path, content, mode=0o644):
+    try:
+        path = P(path)
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(content)
+        os.chmod(path, mode)
+        return True
+    except OSError as e:
+        print("    警告：写 %s 失败：%s" % (path, e))
+        return False
+
+
+def rm_file(path):
+    try:
+        path = P(path)
+        if os.path.exists(path):
+            os.remove(path)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def has_swap():
+    """当前有 swap，或我们已配置了 zram 服务（开机就会建）——两者对
+    swappiness 的取值意义相同：有 zram 就该用 100。"""
+    try:
+        with open(P("/proc/swaps")) as f:
+            if len([l for l in f.read().splitlines()[1:] if l.strip()]) > 0:
+                return True
+    except OSError:
+        pass
+    return os.path.exists(P(ZRAM_SWAP_UNIT))
+
+
+def docker_installed():
+    return any(os.path.exists(P(p)) for p in
+               ("/usr/bin/dockerd", "/etc/docker/daemon.json", "/var/lib/docker/overlay2"))
+
+
+# ------------------------- 各项优化 -------------------------
+def item_zram(apply=True):
+    if has_swap():
+        return "已有 swap，跳过"
+    if not apply:
+        return "未启用"
+    if not os.path.exists(P("/sys/block/zram0")):
+        ok, out = run(["modprobe", "zram"])
+        if not os.path.exists(P("/sys/block/zram0")):
+            return "不可用（%s）" % (out or "无 /sys/block/zram0")
+    script = '''#!/bin/sh
+# redmi2-zram-setup — 建 zram 交换（幂等，重启后重建）
+set -eu
+
+Z=/dev/zram0
+[ -e "$Z" ] || modprobe zram
+# 已经是 swap 就别动
+grep -q "^$Z " /proc/swaps 2>/dev/null && exit 0
+[ -e /sys/block/zram0/disksize ] || exit 0
+
+MEM_MB=$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)
+SIZE_MB=$((MEM_MB / 2))
+[ "$SIZE_MB" -gt 1500 ] && SIZE_MB=1500
+[ "$SIZE_MB" -lt 128 ] && SIZE_MB=128
+
+# 内核 ZRAM 默认 zstd（CONFIG_ZRAM_DEF_COMP_ZSTD=y）；显式写一次更保险
+echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+echo "${SIZE_MB}M" > /sys/block/zram0/disksize
+mkswap "$Z" >/dev/null
+swapon -p 100 "$Z"
+echo "zram: ${SIZE_MB}MB 已启用（zstd，优先级 100）"
+'''
+    write_file(ZRAM_SWAP_SCRIPT, script, 0o755)
+    write_file(ZRAM_SWAP_UNIT, '''[Unit]
+Description=zram swap (Redmi 2 low-memory)
+Documentation=man:zramctl(8)
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=swap.target multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/redmi2-zram-setup
+
+[Install]
+WantedBy=swap.target
+''')
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "redmi2-zram.service"])
+    run(["systemctl", "start", "redmi2-zram.service"])
+    return "已启用"
+
+
+def item_zram_revert():
+    run(["swapoff", "/dev/zram0"])
+    rm_file(ZRAM_SWAP_UNIT)
+    rm_file(ZRAM_SWAP_SCRIPT)
+    run(["systemctl", "daemon-reload"])
+    return "已撤销"
+
+
+def item_swappiness(apply=True):
+    path = os.path.join(SYSCTL_DIR, M_SWAPPINESS)
+    if not apply:
+        return "已设置" if os.path.exists(P(path)) else "未设置"
+    sw = "100" if has_swap() else "60"
+    write_file(path, '''# 红米 2 低内存调优：有 zram 时 swappiness=100（内核推荐值）
+vm.swappiness = %s
+vm.vfs_cache_pressure = 100
+# 脏页别攒太多再一次性写 eMMC
+vm.dirty_writeback_centisecs = 1500
+vm.dirty_expire_centisecs = 3000
+vm.dirty_ratio = 10
+vm.dirty_background_ratio = 5
+''' % sw)
+    run(["sysctl", "-p", path])
+    return "swappiness=%s" % sw
+
+
+def item_swappiness_revert():
+    rm_file(os.path.join(SYSCTL_DIR, M_SWAPPINESS))
+    run(["sysctl", "vm.swappiness=60"])
+    return "已撤销"
+
+
+def item_journald(apply=True):
+    path = os.path.join(JOURNALD_DIR, M_JOURNALD)
+    if not apply:
+        return "已设置" if os.path.exists(P(path)) else "未设置"
+    write_file(path, '''# 红米 2 长期在线：日志放内存，减少 eMMC 写入。
+# 代价：断电后本次启动的日志丢失。要保留就改成 Storage=persistent。
+[Journal]
+Storage=volatile
+RuntimeMaxUse=64M
+SystemMaxUse=64M
+SystemMaxFileSize=8M
+MaxRetentionSec=7day
+ForwardToSyslog=no
+''')
+    run(["systemctl", "restart", "systemd-journald"])
+    return "volatile，上限 64M"
+
+
+def item_journald_revert():
+    rm_file(os.path.join(JOURNALD_DIR, M_JOURNALD))
+    run(["systemctl", "restart", "systemd-journald"])
+    return "已撤销"
+
+
+def item_noatime(apply=True):
+    """remount 根分区加 noatime。
+
+    不能用 fstab：这套系统的根分区是内核 cmdline 里 `root=UUID=... rw rootwait`
+    直接挂的，fstab 里只有 /boot 一行。改 cmdline 要动 bootfs 的 extlinux.conf，
+    风险大；remount 幂等、可撤销、失败也不影响启动，所以选它。
+    """
+    unit_path = os.path.join("/etc/systemd/system", M_NOATIME_UNIT)
+    if not apply:
+        return "已设置" if os.path.exists(P(unit_path)) else "未设置"
+    write_file(unit_path, '''[Unit]
+Description=Remount root with noatime (Redmi 2 eMMC longevity)
+After=local-fs.target
+Before=multi-user.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 失败不报错：某些情况下 remount 可能被 SELinux/只读根阻挡，不影响启动
+ExecStart=/bin/sh -c 'mount -o remount,noatime / || true'
+
+[Install]
+WantedBy=multi-user.target
+''')
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "redmi2-noatime.service"])
+    run(["systemctl", "start", "redmi2-noatime.service"])
+    return "已启用"
+
+
+def item_noatime_revert():
+    run(["systemctl", "disable", "redmi2-noatime.service"])
+    rm_file(os.path.join("/etc/systemd/system", M_NOATIME_UNIT))
+    run(["systemctl", "daemon-reload"])
+    return "已撤销"
+
+
+def item_fstrim(apply=True):
+    if not apply:
+        ok, out = run(["systemctl", "is-enabled", M_FSTRIM_ENABLED])
+        return "已启用" if ok and out.startswith("enabled") else "未启用"
+    ok, out = run(["systemctl", "enable", M_FSTRIM_ENABLED])
+    return "已启用" if ok else "启用失败（%s）" % out
+
+
+def item_fstrim_revert():
+    run(["systemctl", "disable", M_FSTRIM_ENABLED])
+    return "已停用"
+
+
+def item_rtc(apply=True):
+    """定时把系统时间写回 RTC。
+
+    设备树有 qcom,pm8941-rtc，内核 CONFIG_RTC_HCTOSYS=y / SYSTOHC=y 已经管了
+    开机读取和每 11 分钟写回。这里加一条兜底 timer，防止 SYSTOHC 因内核
+    版本差异没生效。
+    """
+    unit = "/etc/systemd/system/" + M_RTC_SERVICE
+    timer = "/etc/systemd/system/" + M_RTC_TIMER
+    if not apply:
+        return "已启用" if os.path.exists(timer) else "未设置"
+    if not glob.glob(P("/dev/rtc*")):
+        return "无 RTC 设备，跳过"
+    if not any(os.path.exists(P(p)) for p in ("/sbin/hwclock", "/usr/sbin/hwclock")):
+        return "无 hwclock，跳过"
+    write_file(unit, '''[Unit]
+Description=Write system time back to RTC (Redmi 2)
+After=time-sync.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/hwclock --systohc || true
+''')
+    write_file(timer, '''[Unit]
+Description=Periodic RTC sync (Redmi 2)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
+''')
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", M_RTC_TIMER])
+    return "已启用"
+
+
+def item_rtc_revert():
+    run(["systemctl", "disable", M_RTC_TIMER])
+    rm_file("/etc/systemd/system/" + M_RTC_SERVICE)
+    rm_file("/etc/systemd/system/" + M_RTC_TIMER)
+    run(["systemctl", "daemon-reload"])
+    return "已撤销"
+
+
+def item_docker_limit(apply=True):
+    d = os.path.join(DOCKER_DROPIN, M_DOCKER_LIMIT)
+    if not docker_installed():
+        return "未装 docker，跳过"
+    if not apply:
+        return "已设置" if os.path.exists(P(d)) else "未设置"
+    write_file(d, '''# 红米 2：给 dockerd 自身限制内存与 CPU，避免它把系统拖垮
+[Service]
+MemoryHigh=128M
+MemoryMax=192M
+CPUWeight=50
+# OOM 时尽量别先杀 dockerd（容器进程 oom_score 天然更高，先被杀）
+OOMScoreAdjust=-500
+''')
+    run(["systemctl", "daemon-reload"])
+    return "已设置（MemoryHigh 128M / Max 192M）"
+
+
+def item_docker_limit_revert():
+    rm_file(os.path.join(DOCKER_DROPIN, M_DOCKER_LIMIT))
+    run(["systemctl", "daemon-reload"])
+    return "已撤销"
+
+
+def item_oomscore(apply=True):
+    """给 sshd / journald 设 OOM 保护分。
+
+    dockerd 的 -500 由上面的 docker.service drop-in 用 OOMScoreAdjust
+    设置（systemd 原生，更早生效且重启保持）。这里只处理 sshd 与
+    journald：它们不是 docker 装出来的，没法保证 drop-in 目录一定在，
+    所以用 oneshot 在启动后写 /proc/<pid>/oom_score_adj。
+    """
+    unit = "/etc/systemd/system/" + M_OOM_SERVICE
+    if not apply:
+        return "已设置" if os.path.exists(P(unit)) else "未设置"
+    write_file(unit, '''[Unit]
+Description=OOM score priorities (protect sshd/journald)
+After=systemd-udev-settle.service ssh.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '\\
+for p in $(pgrep -x sshd); do echo -500 > /proc/$p/oom_score_adj; done; \\
+for p in $(pgrep -x systemd-journal); do echo -100 > /proc/$p/oom_score_adj; done'
+''')
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "redmi2-oom-priority.service"])
+    run(["systemctl", "start", "redmi2-oom-priority.service"])
+    return "已启用"
+
+
+def item_oomscore_revert():
+    run(["systemctl", "disable", "redmi2-oom-priority.service"])
+    rm_file("/etc/systemd/system/" + M_OOM_SERVICE)
+    run(["systemctl", "daemon-reload"])
+    return "已撤销"
+
+
+def item_watchdog(apply=True):
+    """启用 systemd 硬件看门狗（pm8916-wdt）。
+
+    实测 dtb 有 /soc@0/spmi@200f000/pmic@0/pon@800/watchdog（compatible
+    qcom,pm8916-wdt），内核 CONFIG_PM8916_WATCHDOG=y 已内建，驱动上限 127 秒。
+    默认 /etc/systemd/system.conf 里 RuntimeWatchdogSec 是注释掉的（=off），
+    等于死机不会自己重启。
+
+    设为 30s：系统卡死时 PM8916 硬件 30 秒后强制复位，长期挂机很重要。
+    """
+    path = os.path.join(DROPIN_DIR, M_WATCHDOG_CONF)
+    if not apply:
+        return "已设置" if os.path.exists(P(path)) else "未设置"
+    write_file(path, "# 红米 2：启用 PM8916 硬件看门狗，系统卡死时自动复位。\n"
+                     "# 设备树有 qcom,pm8916-wdt，内核 CONFIG_PM8916_WATCHDOG=y 已内建；\n"
+                     "# systemd 每 15 秒（超时一半）喂狗，喂不上则 30 秒后硬件复位。\n"
+                     "[Manager]\nRuntimeWatchdogSec=30s\nRebootWatchdogSec=10min\n")
+    run(["systemctl", "daemon-reexec"])
+    return "已启用（30s）"
+
+
+def item_watchdog_revert():
+    rm_file(os.path.join(DROPIN_DIR, M_WATCHDOG_CONF))
+    run(["systemctl", "daemon-reexec"])
+    return "已撤销"
+
+
+def item_trim(apply=True):
+    """关掉长期在线场景下的无用定时任务。
+
+    apt-daily / apt-daily-upgrade：随机在开机后跑 apt update，小内存机器上
+    会让 dockerd/容器卡顿且写盘；要更新时手动 apt 即可。
+    man-db / motd-news：周期重建 man 索引、联网拉 motd 新闻，纯浪费。
+    NetworkManager-wait-online：等网络就绪，实测占 1 分钟启动，SSH/webssh 不依赖它。
+    """
+    if not apply:
+        return "已设置" if os.path.exists(P(M_TRIM_STATE)) else "未设置"
+    disabled = []
+    for u in M_TRIM_SERVICES:
+        ok, _ = run(["systemctl", "disable", u])
+        if ok:
+            disabled.append(u)
+    for u in ("apt-daily.service", "apt-daily-upgrade.service"):
+        run(["systemctl", "mask", u])
+    write_file(M_TRIM_STATE, "\n".join(disabled) + "\n")
+    return "已停用 %d 个定时器" % len(disabled)
+
+
+def item_trim_revert():
+    try:
+        with open(P(M_TRIM_STATE)) as f:
+            units = [l.strip() for l in f if l.strip()]
+    except OSError:
+        units = M_TRIM_SERVICES
+    for u in ("apt-daily.service", "apt-daily-upgrade.service"):
+        run(["systemctl", "unmask", u])
+    for u in units:
+        run(["systemctl", "enable", u])
+    rm_file(M_TRIM_STATE)
+    return "已恢复"
+
+
+ITEMS = [
+    ("zram", item_zram, item_zram_revert, "zram 交换（≈50% 内存，zstd）"),
+    ("watchdog", item_watchdog, item_watchdog_revert, "systemd 硬件看门狗（30s 自动复位）"),
+    ("trim", item_trim, item_trim_revert, "关掉 apt-daily 等无用定时任务"),
+    ("swappiness", item_swappiness, item_swappiness_revert, "swappiness 与脏页参数"),
+    ("journald", item_journald, item_journald_revert, "journald 日志内存化"),
+    ("noatime", item_noatime, item_noatime_revert, "根分区 remount noatime"),
+    ("fstrim", item_fstrim, item_fstrim_revert, "每周 fstrim"),
+    ("rtc", item_rtc, item_rtc_revert, "RTC 时间回写"),
+    ("docker-limit", item_docker_limit, item_docker_limit_revert, "dockerd 内存/CPU 上限"),
+    ("oomscore", item_oomscore, item_oomscore_revert, "OOM 优先级：保 sshd/dockerd"),
+]
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else "apply"
+    only = None
+    if len(args) > 1:
+        only = set(x.strip() for x in args[1].split(",") if x.strip())
+
+    if cmd == "status":
+        for name, fn, _, desc in ITEMS:
+            try:
+                st = fn(apply=False)
+            except Exception as e:  # noqa: BLE001
+                st = "出错：%s" % e
+            print("%-14s %-36s %s" % (name, desc, st))
+        return 0
+
+    if cmd not in ("apply", "revert"):
+        print(__doc__)
+        return 1
+
+    print("%s（%s）" % ("应用优化" if cmd == "apply" else "撤销优化",
+                       "全部" if not only else ",".join(sorted(only))))
+    for name, fn, fn_revert, desc in ITEMS:
+        if only and name not in only:
+            continue
+        try:
+            st = fn(apply=True) if cmd == "apply" else fn_revert()
+        except Exception as e:  # noqa: BLE001
+            st = "出错：%s" % e
+        print("  %-14s %-36s %s" % (name, desc, st))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
