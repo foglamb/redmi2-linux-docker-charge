@@ -1,0 +1,17 @@
+[Unit]
+Description=Redmi 2 SMB1360 charge cap (float voltage 4.00V + auto stop at 80%)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+# 不要加 RemainAfterExit=yes：否则服务一直 active，timer 触发时 systemd 会认为
+# 单元已在运行而跳过，周期性纠偏就永远不会执行。
+ExecStartPre=/sbin/modprobe smb1360
+ExecStartPre=/sbin/modprobe i2c-dev
+# 浮充电压只在驱动 probe 时写一次（来自设备树的 4350），之后不会被内核覆盖；
+# 这里重复设置是为了兜住手动改动、电量计复位等异常情况。
+ExecStart=/usr/local/sbin/redmi2-charge-limit apply conservative
+ExecStartPost=/usr/local/sbin/redmi2-charge-limit auto
+
+[Install]
+WantedBy=multi-user.target

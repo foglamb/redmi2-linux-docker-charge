@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-charge-limit — 红米 2 (wt88047) SMB1360 充电控制，防长期插电鼓包
+
+只依赖 python3（镜像里的 python3.12 内建 fcntl），不需要 apt 装 i2c-tools。
+
+硬件事实（核对 msm8916-mainline/linux v6.12.1 源码与从 Image.gz 提取的真实 .config）：
+  · 充电/电量计 SMB1360，I2C 地址 0x14，挂 blsp_i2c4
+  · 设备树默认 qcom,float-voltage-mv = 4350（充满到 4.35V）、qcom,rsense-10mohm
+  · 浮充电压寄存器 0x15 bits[6:0]：mV = 3460 + code*10，范围 3460~4730，步进 10
+  · 充电使能寄存器 0x42：bit1 = CMD_CHG_EN；bit0 = CMD_OTG_EN（OTG 升压，别碰）
+  · 10mΩ 采样电阻让电流档表翻倍，最低实际 900mA → 降电流没意义
+  · 驱动无 set_property，只能直接写寄存器
+  · 浮充电压只在驱动 probe 时写一次（来自设备树的 4350），延迟初始化不再改它；
+    所以开机后任何时候写 0x15 都有效，不会被内核覆盖。timer 每 5 分钟只是兜底。
+  · 关键：驱动已绑定 0x14，用 I2C_SLAVE 打开会被判 EBUSY（i2c-dev 查重），
+    必须用 I2C_SLAVE_FORCE(0x0706)
+
+用法：
+  redmi2-charge-limit apply [conservative|balanced|stock]
+  redmi2-charge-limit auto      # 电量 ≥80% 停充，≤75% 恢复
+  redmi2-charge-limit stop | resume | check | restore
+  HI=80 LO=75 可用环境变量改阈值
+"""
+import glob
+import os
+import struct
+import sys
+import time
+
+CHG_ADDR = 0x14
+REG_CURRENT = 0x13
+REG_FLOAT = 0x15
+REG_CMD = 0x42
+CMD_CHG_EN = 0x02
+CMD_OTG_EN = 0x01
+SYSFS_BAT = "/sys/class/power_supply/smb1360-battery"
+LOG = "/var/log/redmi2-charge-limit.log"
+HI = int(os.environ.get("HI", "80"))
+LO = int(os.environ.get("LO", "75"))
+SIM_STATE = os.environ.get("REDMI2_SIM")  # 测试用：指向 JSON 状态文件
+
+I2C_SLAVE_FORCE = 0x0706
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
+
+
+def log(msg):
+    line = "%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), msg)
+    print(msg)
+    try:
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+# ------------------------- 寄存器访问后端 -------------------------
+class RealBackend:
+    """真机：i2c-dev + I2C_RDWR 组合传输（写寄存器地址后 repeated-start 读）。"""
+
+    def __init__(self):
+        self.bus = self._find_bus()
+
+    @staticmethod
+    def _open(bus):
+        import fcntl
+        fd = os.open("/dev/i2c-%d" % bus, os.O_RDWR)
+        # 驱动已占用 0x14：I2C_SLAVE 会被 i2cdev_check_addr 判 EBUSY，必须 FORCE
+        fcntl.ioctl(fd, I2C_SLAVE_FORCE, CHG_ADDR)
+        return fd
+
+    def _find_bus(self):
+        # 优先按 sysfs 里的客户端目录定位：<adapter>-0014，地址 0x14 在总线上唯一。
+        # 不按 name 匹配，因为 of_alias_from_compatible 生成的名字来自设备树节点别名
+        # （本机是 "battery"），不是驱动名 "smb1360"。
+        for p in glob.glob("/sys/bus/i2c/devices/*-0014"):
+            base = os.path.basename(p)
+            try:
+                return int(base.rsplit("-", 1)[0])
+            except ValueError:
+                continue
+        last = None
+        for dev in sorted(glob.glob("/dev/i2c-*")):
+            try:
+                bus = int(dev.rsplit("-", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            fd = None
+            try:
+                fd = self._open(bus)
+                if self._read_on(fd, REG_FLOAT) is not None:
+                    os.close(fd)
+                    return bus
+            except OSError as e:
+                last = e
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        raise SystemExit("找不到 SMB1360(0x14)：确认已 modprobe smb1360 i2c-dev（%s）" % last)
+
+    @staticmethod
+    def _msg(addr, flags, length, buf_addr):
+        # struct i2c_msg: u16 addr, u16 flags, u16 len, (2B pad), u8 *buf  => 16B on arm64
+        return struct.pack("<HHH2xQ", addr, flags, length, buf_addr)
+
+    @staticmethod
+    def _ioctl(fd, msgs_bytes, nmsgs):
+        import ctypes
+        import fcntl
+        arr = (ctypes.c_char * len(msgs_bytes)).from_buffer_copy(msgs_bytes)
+        pkt = ctypes.create_string_buffer(
+            struct.pack("<Q I", ctypes.addressof(arr), nmsgs) + b"\0" * 4, 16)
+        fcntl.ioctl(fd, I2C_RDWR, pkt.raw)
+
+    def _read_on(self, fd, reg):
+        import ctypes
+        wbuf = ctypes.create_string_buffer(bytes([reg & 0xff]), 1)
+        rbuf = ctypes.create_string_buffer(1)
+        msgs = (self._msg(CHG_ADDR, 0, 1, ctypes.addressof(wbuf)) +
+                self._msg(CHG_ADDR, I2C_M_RD, 1, ctypes.addressof(rbuf)))
+        self._ioctl(fd, msgs, 2)
+        return rbuf.raw[0]
+
+    def read(self, reg):
+        fd = self._open(self.bus)
+        try:
+            return self._read_on(fd, reg)
+        finally:
+            os.close(fd)
+
+    def write(self, reg, val):
+        import ctypes
+        fd = self._open(self.bus)
+        try:
+            buf = ctypes.create_string_buffer(bytes([reg & 0xff, val & 0xff]), 2)
+            self._ioctl(fd, self._msg(CHG_ADDR, 0, 2, ctypes.addressof(buf)), 1)
+        finally:
+            os.close(fd)
+
+    def close(self):
+        pass
+
+
+class SimBackend:
+    """测试：用 JSON 文件模拟寄存器与电量，验证逻辑而不碰硬件。"""
+
+    def __init__(self):
+        import json
+        self.json = json
+        self.bus = 4
+        try:
+            with open(SIM_STATE) as f:
+                self.state = json.load(f)
+        except OSError:
+            self.state = {"regs": {"0x15": 0x59, "0x42": 0x03, "0x13": 0x04},
+                          "capacity": 50}
+
+    def _save(self):
+        with open(SIM_STATE, "w") as f:
+            self.json.dump(self.state, f)
+
+    def _regs(self):
+        return self.state.setdefault("regs", {})
+
+    def read(self, reg):
+        return int(self._regs().get("0x%02x" % reg, 0))
+
+    def write(self, reg, val):
+        self._regs()["0x%02x" % reg] = val & 0xff
+        self._save()
+
+    def close(self):
+        pass
+
+    def capacity(self):
+        return self.state.get("capacity")
+
+
+def backend():
+    if SIM_STATE:
+        return SimBackend()
+    return RealBackend()
+
+
+# ------------------------- 业务逻辑 -------------------------
+def set_float(mv):
+    if not (3460 <= mv <= 4730):
+        sys.exit("电压越界 %d mV（3460~4730）" % mv)
+    code = (mv - 3460) // 10
+    be = backend()
+    try:
+        old = be.read(REG_FLOAT)
+        new = (old & 0x80) | (code & 0x7f)   # 保留 bit7，其余写码值
+        if new != old:
+            be.write(REG_FLOAT, new)
+        rb = 3460 + (be.read(REG_FLOAT) & 0x7f) * 10
+    finally:
+        be.close()
+    log("float=%d mV (i2c-%s reg0x15 0x%02x -> 0x%02x)" % (rb, be.bus, old, new))
+    if rb != mv:
+        log("警告：回读 %d mV 与目标 %d mV 不一致（10mV 步进取整）" % (rb, mv))
+
+
+def set_charging(on):
+    """只改 bit1，保留 bit0(OTG) 与其它位。"""
+    be = backend()
+    try:
+        old = be.read(REG_CMD)
+        if on:
+            new = old | CMD_CHG_EN
+        else:
+            new = old & ~CMD_CHG_EN & 0xff
+        if new != old:
+            be.write(REG_CMD, new)
+        rb = be.read(REG_CMD)
+    finally:
+        be.close()
+    log("charging=%s (reg0x42 0x%02x -> 0x%02x, OTG bit 保持 %d)"
+        % ("enabled" if rb & CMD_CHG_EN else "disabled", old, rb,
+           1 if rb & CMD_OTG_EN else 0))
+
+
+def battery_capacity():
+    if SIM_STATE:
+        be = SimBackend()
+        return be.capacity()
+    try:
+        with open(os.path.join(SYSFS_BAT, "capacity")) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def auto_mode():
+    cap = battery_capacity()
+    if cap is None:
+        log("读不到电量（%s 不存在），跳过自动停充" % SYSFS_BAT)
+        return
+    if cap >= HI:
+        set_charging(False)
+    elif cap <= LO:
+        set_charging(True)
+    else:
+        log("capacity=%d%% 在 %d~%d%% 之间，保持现状" % (cap, LO, HI))
+
+
+def check():
+    be = backend()
+    try:
+        v = be.read(REG_FLOAT)
+        c = be.read(REG_CURRENT)
+        m = be.read(REG_CMD)
+        bus = be.bus
+    finally:
+        be.close()
+    idx = (c >> 2) & 7
+    print("i2c bus        : i2c-%s  chip 0x%02x (SMB1360)" % (bus, CHG_ADDR))
+    print("float voltage  : %d mV" % (3460 + (v & 0x7f) * 10))
+    print("fast chg reg   : idx %d -> 实际约 %d mA (10mΩ 翻倍)" % (idx, (450 + 150 * idx) * 2))
+    print("charging       : %s" % ("enabled" if m & CMD_CHG_EN else "disabled"))
+    print("capacity       : %s %%" % (battery_capacity(),))
+    if not SIM_STATE:
+        for name, path in [("batt voltage", "voltage_now"), ("batt current", "current_now"),
+                           ("batt temp", "temp"), ("status", "status"), ("health", "health")]:
+            try:
+                with open(os.path.join(SYSFS_BAT, path)) as f:
+                    print("%-14s : %s" % (name, f.read().strip()))
+            except OSError:
+                pass
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "apply"
+    if cmd == "apply":
+        arg = sys.argv[2] if len(sys.argv) > 2 else "conservative"
+        prof = {"conservative": 4000, "balanced": 4100, "stock": 4350}
+        if arg not in prof:
+            sys.exit("档位: conservative|balanced|stock")
+        set_float(prof[arg])
+    elif cmd == "auto":
+        auto_mode()
+    elif cmd == "stop":
+        set_charging(False)
+    elif cmd == "resume":
+        set_charging(True)
+    elif cmd == "check":
+        check()
+    elif cmd == "restore":
+        set_float(4350)
+        set_charging(True)
+    else:
+        sys.exit("用法: redmi2-charge-limit {apply [conservative|balanced|stock]|auto|stop|resume|check|restore}")
+
+
+if __name__ == "__main__":
+    main()

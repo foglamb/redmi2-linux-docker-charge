@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodic Redmi 2 charge cap enforcement (float 4.00V + hysteresis 75-80%)
+
+[Timer]
+# 显式指定 Unit，避免把同名 service 猜错
+Unit=redmi2-charge-limit.service
+OnBootSec=90s
+OnUnitActiveSec=5min
+AccuracySec=20s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
