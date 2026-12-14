@@ -102,7 +102,7 @@ python3 scripts/img2simg.py ./rootfs-injected.raw ./rootfs.img
 | --- | --- |
 | `/usr/local/sbin/redmi2-charge-limit` | 限充工具（apply / auto / stop / resume / check / restore） |
 | `/usr/local/sbin/redmi2-install-docker` | 一键装 docker-ce + zram + 内核模块配置 |
-| `/etc/systemd/system/redmi2-charge-limit.service` | 开机把浮充电压设为 4.00V，并按电量停充/恢复 |
+| `/etc/systemd/system/redmi2-charge-limit.service` | 开机把浮充电压设为 4.00V，≥80% 停充（含禁用自动再充），≤75% 恢复 |
 | `/etc/systemd/system/redmi2-charge-limit.timer` | 每 5 分钟再跑一次同一个 service（纠正手动改动/异常复位） |
 | `/etc/modules-load.d/redmi2-charge.conf` | 开机加载 `i2c-dev`、`smb1360` |
 | `/etc/modules-load.d/redmi2-docker.conf` | 开机加载 overlay/br_netfilter/nf_tables/veth/bridge |
@@ -158,7 +158,11 @@ sudo mkdir -p /mnt/sd/docker && sudo mount /dev/mmcblk1p1 /mnt/sd
 - 红米 2 用**外置 SMB1360** 充电芯片，I2C 0x14，挂 `blsp_i2c4`
 - 设备树默认 `qcom,float-voltage-mv = <4350>`，即充满到 **4.35V**
 - 浮充电压寄存器 **0x15**：`电压 = 3460mV + code×10mV`，范围 3460~4730mV
-- 充电使能：寄存器 **0x42 bit1**
+- 充电使能：寄存器 **0x42 bit1**（bit0 是 OTG 升压，绝不能碰）
+- **自动再充**：设备树 `qcom,fg-auto-recharge-soc = <95>`，芯片在电量跌回 95% 时会
+  **自己重新开始充电**。只清 `0x42 bit1` 挡不住它 —— 必须把 **0x07 bit2**
+  (`CFG_AUTO_RECHG_DIS`) 置 1，从硬件上关掉这条路径。这是长时间插电场景的关键一步
+- 输入限流：`0x05` bits[3:0]，驱动默认写 `0x06`（约 800mA），长期插电发热主要来自这里
 - `qcom,rsense-10mohm`：电流档表 `{450,600,…,1500}` 在 10mΩ 下**实际翻倍**，
   所以最低实际充电电流就是 **900mA** —— 靠降电流护电池这条路走不通
 - 内核 `smb1360.c` 只暴露只读属性，改电压必须直接写寄存器（本工具就是这么做的）
@@ -176,13 +180,38 @@ sudo mkdir -p /mnt/sd/docker && sudo mount /dev/mmcblk1p1 /mnt/sd
 | `balanced` | 4.10V | 约 85% | 每天用、偶尔拔 |
 | `stock` | 4.35V | 100% | 恢复原厂 |
 
-再加一层：电量 ≥80% 直接停充，≤75% 恢复，形成 75~80% 循环，而不是一直在 100% 顶着充。
+再加一层：电量 ≥80% 时先置 `0x07 bit2` 关掉自动再充，再清 `0x42 bit1` 停充；
+降到 ≤75% 重新开充。形成 75~80% 的循环，而不是一直顶在 100%。
+
+> 为什么不是简单地"清掉 CMD_CHG_EN 就完事"：设备树的自动再充阈值是 95%，芯片会在
+> 电量回落到 95% 时自行恢复充电。停充必须同时关掉这条硬件路径，否则所谓"停充"
+> 只是每 5 分钟被 timer 补一次的假象。
+
+**验证状态（诚实说明）**
+
+| 结论 | 依据 | 状态 |
+| --- | --- | --- |
+| 寄存器地址/位定义、`3460+code×10` 电压公式、10mΩ 电流翻倍 | 主线 `smb1360.c` 源码 | ✅ 已核对源码 |
+| 设备树 `float-voltage-mv=4350`、`fg-auto-recharge-soc=95`、`rsense-10mohm` | 从 v2.0 镜像的 dtb 二进制解出 | ✅ 已解析实物 |
+| `0x07 bit2` 可关自动再充 | 驱动按 `qcom,recharge-disabled` 置该位 | ⚠️ 源码推断，**未在真机验证** |
+| 清 `0x42 bit1` 能真正停充 | 驱动 `hw_init` 用 `regmap_set_bits` 使能 | ⚠️ **未在真机验证** |
+
+因为没在真机上跑过，脚本做了两层保险：`auto` 每 5 分钟由 timer 重跑一次，
+即便某条路径被芯片自己改写也会被纠回。真机到手后建议先跑：
+
+```bash
+sudo redmi2-charge-limit check          # 记录初始值
+sudo redmi2-charge-limit stop
+sleep 30 && sudo redmi2-charge-limit check   # 确认 charging: disabled 且电流归零
+```
 
 ```bash
 sudo redmi2-charge-limit apply conservative   # 4.00V
 sudo redmi2-charge-limit auto                 # 按电量停充/恢复（timer 每 5 分钟自动跑同一服务）
 sudo redmi2-charge-limit check                # 看实际电压/电流/电量/温度
-sudo redmi2-charge-limit restore              # 回原厂
+sudo redmi2-charge-limit disable-auto-recharge  # 只关芯片自动再充（调试用）
+sudo redmi2-charge-limit enable-auto-recharge   # 恢复
+sudo redmi2-charge-limit restore              # 回原厂（4.35V + 开充电 + 开自动再充）
 ```
 
 `check` 的典型输出：
@@ -190,12 +219,15 @@ sudo redmi2-charge-limit restore              # 回原厂
 ```
 i2c bus        : i2c-4  chip 0x14 (SMB1360)
 float voltage  : 4000 mV
-fast chg reg   : idx 1 -> 实际约 1200 mA (10mΩ)
+fast chg reg   : idx 0 -> 实际约 900 mA (10mΩ 翻倍)
 charging       : disabled
+auto-recharge  : disabled (0x07 bit2=1)
 capacity       : 80 %
-batt voltage   : 4012000 uV
-batt temp      : 285 0.1℃
-status/health  : Full / Good
+batt voltage   : 4012000
+batt current   : 0
+batt temp      : 285
+status         : Full
+health         : Good
 ```
 
 ### 还有三件物理层面的事（比软件更有效）
@@ -242,5 +274,6 @@ MQTT、内网 DNS、Klipper 上位机、定时任务），不是桌面替代品�
 python3 tests/test_charge_limit.py
 ```
 
-用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 22 项断言：档位切换、迟滞停充/恢复、
-只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、`check` 输出数值等，不接触真实硬件。
+用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 33 项断言：档位切换、迟滞停充/恢复、
+只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、自动再充 bit 的开关与恢复、
+`check` 输出数值等，不接触真实硬件。

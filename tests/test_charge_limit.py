@@ -33,7 +33,7 @@ def run(state, *args, hi=None, lo=None):
 def newstate(**kw):
     fd, path = tempfile.mkstemp(suffix=".json")
     os.close(fd)
-    st = {"regs": {"0x15": 0x59, "0x42": 0x03, "0x13": 0x04}, "capacity": 50}
+    st = {"regs": {"0x15": 0x59, "0x42": 0x03, "0x13": 0x04, "0x07": 0x11}, "capacity": 50}
     st.update(kw)
     with open(path, "w") as f:
         json.dump(st, f)
@@ -130,6 +130,38 @@ s = newstate(capacity=None)
 rc, out, st = run(s, "auto")
 check("退出码 0", rc == 0, out)
 check("给出提示", "读不到电量" in out, out)
+
+print("== 13. auto 停充时同时硬件禁用自动再充（0x07 bit2）==")
+s = newstate(capacity=82)
+rc, out, st = run(s, "auto")
+misc = reg(st, "0x07")
+check("bit2 被置 1", misc & 0x04, hex(misc))
+check("其它位保留（0x11 -> 0x15）", misc == 0x15, hex(misc))
+
+print("== 14. 恢复原厂时把自动再充打开 ==")
+s = newstate(regs={"0x15": 0x36, "0x42": 0x01, "0x13": 0x00, "0x07": 0x15}, capacity=50)
+rc, out, st = run(s, "restore")
+check("bit2 被清 0", not (reg(st, "0x07") & 0x04), hex(reg(st, "0x07")))
+check("0x07 回到 0x11", reg(st, "0x07") == 0x11, hex(reg(st, "0x07")))
+check("0x42 恢复 0x03", reg(st, "0x42") == 0x03, hex(reg(st, "0x42")))
+
+print("== 15. 低电量恢复充电时不强改自动再充位 ==")
+s = newstate(regs={"0x15": 0x36, "0x42": 0x01, "0x13": 0x00, "0x07": 0x11}, capacity=70)
+rc, out, st = run(s, "auto")
+check("0x07 保持 0x11", reg(st, "0x07") == 0x11, hex(reg(st, "0x07")))
+check("充电位恢复", reg(st, "0x42") & 0x02, hex(reg(st, "0x42")))
+
+print("== 16. 显式开关自动再充 ==")
+s = newstate()
+rc, out, st = run(s, "disable-auto-recharge")
+check("disable 后 bit2=1", reg(st, "0x07") & 0x04, hex(reg(st, "0x07")))
+rc, out, st = run(s, "enable-auto-recharge")
+check("enable 后 bit2=0", not (reg(st, "0x07") & 0x04), hex(reg(st, "0x07")))
+
+print("== 17. check 显示自动再充状态 ==")
+s = newstate(regs={"0x15": 0x36, "0x42": 0x01, "0x13": 0x00, "0x07": 0x15}, capacity=82)
+rc, out, st = run(s, "check")
+check("显示 auto-recharge disabled", "auto-recharge  : disabled" in out, out)
 
 print()
 if FAIL:

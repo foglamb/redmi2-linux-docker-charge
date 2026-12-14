@@ -31,7 +31,9 @@ import time
 CHG_ADDR = 0x14
 REG_CURRENT = 0x13
 REG_FLOAT = 0x15
+REG_MISC = 0x07
 REG_CMD = 0x42
+MISC_AUTO_RECHG_DIS = 0x04   # bit2：关掉“电量掉到阈值就自动再充”
 CMD_CHG_EN = 0x02
 CMD_OTG_EN = 0x01
 SYSFS_BAT = "/sys/class/power_supply/smb1360-battery"
@@ -224,6 +226,26 @@ def set_charging(on):
            1 if rb & CMD_OTG_EN else 0))
 
 
+def set_auto_recharge(enabled):
+    """禁用/启用芯片的自动再充（0x07 bit2 CFG_AUTO_RECHG_DIS）。
+
+    设备树把 qcom,fg-auto-recharge-soc 设为 95，芯片在电量跌回 95% 时会自行
+    重新开始充电，于是“到 80% 停充”会被绕过。只清 CMD_CHG_EN 挡不住它；
+    把 bit2 置 1 是从硬件上关掉这条路径。
+    """
+    be = backend()
+    try:
+        old = be.read(REG_MISC)
+        new = old & ~MISC_AUTO_RECHG_DIS if enabled else old | MISC_AUTO_RECHG_DIS
+        if new != old:
+            be.write(REG_MISC, new)
+        rb = be.read(REG_MISC)
+    finally:
+        be.close()
+    log("auto-recharge=%s (reg0x07 0x%02x -> 0x%02x)"
+        % ("enabled" if not rb & MISC_AUTO_RECHG_DIS else "disabled", old, rb))
+
+
 def battery_capacity():
     if SIM_STATE:
         be = SimBackend()
@@ -241,6 +263,7 @@ def auto_mode():
         log("读不到电量（%s 不存在），跳过自动停充" % SYSFS_BAT)
         return
     if cap >= HI:
+        set_auto_recharge(False)   # 先断掉芯片“掉到 95% 自动再充”的路径
         set_charging(False)
     elif cap <= LO:
         set_charging(True)
@@ -254,6 +277,7 @@ def check():
         v = be.read(REG_FLOAT)
         c = be.read(REG_CURRENT)
         m = be.read(REG_CMD)
+        misc = be.read(REG_MISC)
         bus = be.bus
     finally:
         be.close()
@@ -262,6 +286,7 @@ def check():
     print("float voltage  : %d mV" % (3460 + (v & 0x7f) * 10))
     print("fast chg reg   : idx %d -> 实际约 %d mA (10mΩ 翻倍)" % (idx, (450 + 150 * idx) * 2))
     print("charging       : %s" % ("enabled" if m & CMD_CHG_EN else "disabled"))
+    print("auto-recharge  : %s" % ("disabled (0x07 bit2=1)" if misc & MISC_AUTO_RECHG_DIS else "enabled"))
     print("capacity       : %s %%" % (battery_capacity(),))
     if not SIM_STATE:
         for name, path in [("batt voltage", "voltage_now"), ("batt current", "current_now"),
@@ -287,10 +312,15 @@ def main():
         set_charging(False)
     elif cmd == "resume":
         set_charging(True)
+    elif cmd == "disable-auto-recharge":
+        set_auto_recharge(False)
+    elif cmd == "enable-auto-recharge":
+        set_auto_recharge(True)
     elif cmd == "check":
         check()
     elif cmd == "restore":
         set_float(4350)
+        set_auto_recharge(True)
         set_charging(True)
     else:
         sys.exit("用法: redmi2-charge-limit {apply [conservative|balanced|stock]|auto|stop|resume|check|restore}")
