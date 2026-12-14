@@ -27,8 +27,9 @@ BASE=${3:-$(cd "$(dirname "$0")/.." && pwd)}
 rm -f "$DST"
 cp --reflink=auto "$SRC" "$DST"
 
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d)          # 解包出来的固件
+STAGE=$(mktemp -d)         # 要写进镜像的零散文件
+trap 'rm -rf "$WORK" "$STAGE"' EXIT
 
 # --- 1. Android sparse -> ext4（官方包是 sparse；已是 ext4 则跳过） ---
 python3 - "$DST" <<'PY'
@@ -101,22 +102,22 @@ link_unit redmi2-charge-limit.service /etc/systemd/system/multi-user.target.want
 link_unit redmi2-charge-limit.timer   /etc/systemd/system/timers.target.wants
 
 # --- 4. 开机加载所需模块与转发 ---
-printf '%s\n' i2c-dev smb1360 > "$WORK/modules-charge.conf"
-printf '%s\n' overlay br_netfilter nf_tables veth bridge > "$WORK/modules-docker.conf"
-write_file "$WORK/modules-charge.conf" /etc/modules-load.d/redmi2-charge.conf
-write_file "$WORK/modules-docker.conf" /etc/modules-load.d/redmi2-docker.conf
-printf '%s\n' 'net.ipv4.ip_forward = 1' > "$WORK/sysctl-docker.conf"
-write_file "$WORK/sysctl-docker.conf"  /etc/sysctl.d/90-redmi2-docker.conf
+printf '%s\n' i2c-dev smb1360 > "$STAGE/modules-charge.conf"
+printf '%s\n' overlay br_netfilter nf_tables veth bridge > "$STAGE/modules-docker.conf"
+write_file "$STAGE/modules-charge.conf" /etc/modules-load.d/redmi2-charge.conf
+write_file "$STAGE/modules-docker.conf" /etc/modules-load.d/redmi2-docker.conf
+printf '%s\n' 'net.ipv4.ip_forward = 1' > "$STAGE/sysctl-docker.conf"
+write_file "$STAGE/sysctl-docker.conf"  /etc/sysctl.d/90-redmi2-docker.conf
 
 # --- 5. WiFi / 基带 / GPU / venus 固件（可选） ---
 if [ -f "$BASE/fw/msm8916-firmware.tar.gz" ]; then
 	tar xzf "$BASE/fw/msm8916-firmware.tar.gz" -C "$WORK"
 	# 包内形态：./wcnss.*  ./wlan/prima/WCNSS_qcom_wlan_nv.bin
 	#           ./qcom/apq8016/modem.*  ./qcom/venus-1.8/*  ./qcom/a300_p*
-	(cd "$WORK" && find . -type f ! -name '*.conf' | sed 's|^\./||') | while read -r rel; do
+	while IFS= read -r rel; do
 		write_file "$WORK/$rel" "/usr/lib/firmware/$rel"
-	done
-	N=$(cd "$WORK" && find . -type f ! -name '*.conf' | wc -l)
+	done < <(cd "$WORK" && find . -type f | sed 's|^\./||')
+	N=$(cd "$WORK" && find . -type f | wc -l)
 	echo "固件已写入 /usr/lib/firmware（$N 个文件）"
 	echo "  说明：镜像自带的 umeko-modem-firmware.service 会先检查"
 	echo "        /lib/firmware/wcnss.mdt，经 /lib->usr/lib 软链已存在，因此自动跳过提取。"
