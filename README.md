@@ -94,7 +94,8 @@ python3 scripts/img2simg.py ./rootfs-injected.raw ./rootfs.img
 ```
 
 `img2simg.py` 的输出可以直接 `fastboot flash userdata ./rootfs.img`。
-超过 4GB 的镜像请改用 AOSP 的 `img2simg`（本脚本是流式的，但 fastboot 大镜像有额外限制）。
+输出前请确认 `sparse 写出: ... N chunks, M blocks` 里的 M 等于原始镜像的块数
+（本脚本会自己打出这行；对不上就是 bug，别拿去刷）。
 
 注入的东西：
 
@@ -271,9 +272,16 @@ MQTT、内网 DNS、Klipper 上位机、定时任务），不是桌面替代品�
 ## 8. 测试
 
 ```bash
-python3 tests/test_charge_limit.py
+python3 tests/test_charge_limit.py   # 33 项
+python3 tests/test_img2simg.py       # 32 项
 ```
 
-用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 33 项断言：档位切换、迟滞停充/恢复、
-只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、自动再充 bit 的开关与恢复、
-`check` 输出数值等，不接触真实硬件。
+- `test_charge_limit.py`：用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 33 项断言，
+  覆盖档位切换、迟滞停充/恢复、只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、
+  自动再充 bit 的开关与恢复、`check` 输出数值等，不接触真实硬件。
+- `test_img2simg.py`：8 种边界镜像（全零、全非零、长零夹非零、末尾全零、末尾非整块…），
+  每种都校验 头部块数 / chunk 累计块数 / 还原数据 三者一致。
+
+> 这个测试是补上一个真实事故的：早期版本按循环次数当块计数，合并连续零块时一次迭代
+> 消耗多块，最终 sparse 声明 524,288 块却写了 951,279 块，**fastboot 会直接拒绝刷写**。
+> 当时的往返测试只用了孤立单零块，恰好绕过了该分支。
