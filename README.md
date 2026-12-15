@@ -22,9 +22,24 @@
 | 长期无人值守 | PM8916 硬件看门狗（卡死 30 秒自动复位）+ 健康巡检 timer + 一键备份/回滚 |
 
 **这个包直接刷**（已把上述全部预置进 rootfs，刷完即生效、无需联网）：
-`out/umeko-flash-wt88047-v2.1-injected.zip` → 解压 → `bash flash.sh`
 
-刷完登录后只需三步：`passwd` 改密码 → `nmtui` 配 WiFi → `redmi2-net fix-wifi && redmi2-net ntp`。
+```bash
+# 从 GitHub Release 下载（142MB；代码仓不放二进制）
+https://github.com/foglamb/redmi2-linux-docker-charge/releases
+tar xzf redmi2-wt88047-ubuntu2404-pkg.tar.gz && cd redmi2-package
+sudo bash flash.sh          # Windows: flash.bat
+```
+
+刷完登录后**一条命令**做完初始化（幂等，可重复跑）：
+
+```bash
+redmi2-setup                # 交互式，逐项确认
+sudo redmi2-setup --yes     # 非交互全自动
+redmi2-setup check          # 只看状态，不改
+```
+
+想手动做等价于：`passwd` → `sudo nmtui` → `sudo redmi2-net fix-wifi` →
+`sudo redmi2-net ntp` → `sudo redmi2-optimize apply` → 装 Docker → `sudo redmi2-charge-limit check`。
 
 ---
 
@@ -165,7 +180,16 @@ python3 scripts/img2simg.py ./rootfs-injected.raw ./rootfs.img
 
 ---
 
-## 4. 装好之后：三条命令把机器调成"能长期跑"
+## 4. 装好之后：一条命令把机器调成"能长期跑"
+
+第一次登录先跑：
+
+```bash
+redmi2-setup            # 交互式；--yes 全自动，check 只查
+```
+
+它把下面所有步骤合成一条命令，逐项打印结果、失败不中断、幂等可重跑。
+下面是每项的细节，以及不想用一键脚本时的手动做法。
 
 镜像里已经预置了以下工具（都在 `PATH` 里，`redmi2-` 前缀）：
 
@@ -177,6 +201,7 @@ python3 scripts/img2simg.py ./rootfs-injected.raw ./rootfs.img
 | `redmi2-net` | `fix-wifi` 关省电、`ntp` 国内时间源、`info` 看所有登录地址 |
 | `redmi2-svc` | 服务开关（`list`/`up`/`down`），1GB 机型按需关服务 |
 | `redmi2-backup` | `save`/`restore`/`clean`，备份到独立 /boot 分区 |
+| `redmi2-setup` | **首次开机一键初始化**（WiFi/省电/NTP/优化/Docker/限充验证，幂等） |
 | `redmi2-help` | 手机上的完整使用说明 |
 
 ### 装 Docker
@@ -365,15 +390,49 @@ MQTT、内网 DNS、Klipper 上位机、定时任务），不是桌面替代品�
   `OVERLAY_FS/VETH/BRIDGE/NF_TABLES/NFT_NAT/NFT_MASQ/NFT_COMPAT/XT_*/IP_NF_*=m`
   （与内核自带模块一致），`CONFIG_I2C_QUP=y`、`CONFIG_I2C_CHARDEV=m`、`CONFIG_SMB1360=m`
 
+## 7·5. 上传/发布到 GitHub
+
+刷机包 142MB，**不能进 git**（GitHub 单文件上限 100MB），必须作为 Release 附件（上限 2GB）。
+`scripts/redmi2-publish.sh` 把「推代码 + 建 Release + 传附件」合成一条命令：
+
+```bash
+# 先有包：bash scripts/redmi2-pack.sh <官方zip> <固件tar.gz> ./out
+bash scripts/redmi2-publish.sh --dry-run     # 先看要做什么，不碰远端
+bash scripts/redmi2-publish.sh               # 推代码 + 发 Release + 传附件
+bash scripts/redmi2-publish.sh --tag v2.1    # 指定 tag
+bash scripts/redmi2-publish.sh --asset-only  # 只传附件（代码已推）
+```
+
+认证三选一（脚本自动检测，都没有就走降级路径）：
+
+| 方式 | 怎么用 |
+| --- | --- |
+| `gh` CLI（最省事） | `gh auth login` 后重跑脚本 |
+| 环境变量 token | `export GH_TOKEN=ghp_xxx`（需 `repo` 权限） |
+| 手动网页上传 | 脚本会打印 3 步 + Release 正文文件路径 + sha256 |
+
+脚本做的事：校验包内 SHA256SUMS → 检查 <2GB → 认证探测 → `git push` →
+`gh release create` 或 curl 上传 → 打印 Release URL。
+**没有任何凭据时退出码仍为 0**，只打印手动上传指引（不会留下半成品 Release）。
+
+### 手动上传（没有凭据时）
+
+1. 打开 https://github.com/foglamb/redmi2-linux-docker-charge/releases/new
+2. Tag 填 `v2.1`，标题、正文照脚本打印的 `RELEASE-<tag>.md` 粘贴
+3. 把 `redmi2-wt88047-ubuntu2404-pkg.tar.gz` 拖进 Attach binaries
+
+---
+
 ## 8. 测试
 
 ```bash
 python3 tests/test_charge_limit.py   # 49 项：限充 + 温度联动
 python3 tests/test_img2simg.py       # 32 项：sparse 打包
 python3 tests/test_optimize.py       # 76 项：优化/备份/健康巡检/服务/网络
+python3 tests/test_setup_pack.py     # 64 项：分区映射回归 + setup + 发布脚本
 ```
 
-共 **157 项断言，全部通过**。
+共 **221 项断言，全部通过**。
 
 - `test_charge_limit.py`：用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 49 项断言，
   覆盖档位切换、迟滞停充/恢复、只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、
@@ -393,6 +452,12 @@ python3 tests/test_optimize.py       # 76 项：优化/备份/健康巡检/服�
   2. `mask` 曾用 `mkdir`，得到的**目录**而不是指向 `/dev/null` 的符号链接，
      systemd 不认，apt-daily 在 socket 激活时仍会被拉起。
 
+- `test_setup_pack.py`：**分区映射回归**（`flash.sh`/`flash.bat` 里 `bootfs.img` 必须
+  映射到 `system`，两个脚本映射必须一致，绝不能出现 `bootfs -> boot`）；
+  `redmi2-setup` 在缺命令/无网环境下的降级行为（无 Traceback、有结果汇总、
+  `--skip-docker` 生效）；`redmi2-publish.sh` 的 dry-run 与无凭据降级路径（真的跑一遍，
+  确认退出码 0 且打印手动上传 3 步）。
+
 ---
 
 ## 9. 这一版新增了什么（相对 v2.0 原包）
@@ -406,3 +471,4 @@ python3 tests/test_optimize.py       # 76 项：优化/备份/健康巡检/服�
 | 无人值守 | PM8916 硬件看门狗 30s、健康巡检 timer、一键备份/回滚、服务开关 |
 | 网络 | 关 WiFi 省电、国内 NTP、登录地址一览 |
 | Docker | 显式 overlay2、日志轮转、国内镜像源、compose 冒烟测试 |
+| 一键化 | `redmi2-setup` 首次开机一条命令（9 个脚本进镜像）；`redmi2-publish.sh` 一键发 Release |

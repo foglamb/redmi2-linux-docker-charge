@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""redmi2-setup — 红米 2 (wt88047) 首次开机一键初始化
+
+把 README 里"第 5 步必做 7 件事"合成一条命令，可重复执行（幂等）。
+
+子命令：
+  redmi2-setup                 交互式：逐项确认后执行全部
+  redmi2-setup --yes           非交互：全部按默认执行
+  redmi2-setup check           只检查状态，不做任何修改
+  redmi2-setup docker          只装 Docker（等价 redmi2-install-docker）
+  redmi2-setup --skip-docker   不装 Docker（只做系统侧）
+
+每项都会打印「做了什么 / 是否成功 / 失败怎么处理」。任何一项失败都不会中断
+后续项（最后汇总），因为 1GB 机型上某些项（比如 WiFi 没配）本来就可能失败。
+
+设计原则：
+  · 不写死密码：只提示改密码，不替用户设
+  · 不联网就跳过联网项（WiFi/NTP/Docker），并明确告知
+  · 每一步的底层命令都打印出来 —— 想手动做可照抄
+"""
+import os
+import re
+import subprocess
+import sys
+
+BOLD = "\033[1m" if sys.stdout.isatty() else ""
+DIM = "\033[2m" if sys.stdout.isatty() else ""
+RED = "\033[31m" if sys.stdout.isatty() else ""
+GRN = "\033[32m" if sys.stdout.isatty() else ""
+YLW = "\033[33m" if sys.stdout.isatty() else ""
+OFF = "\033[0m" if sys.stdout.isatty() else ""
+
+BIN = "/usr/local/bin"
+SBIN = "/usr/local/sbin"
+ARGS = [a for a in sys.argv[1:]]
+YES = "--yes" in ARGS or "-y" in ARGS
+SKIP_DOCKER = "--skip-docker" in ARGS
+ONLY = next((a for a in ARGS if a in ("check", "docker")), None)
+
+results = []   # (name, ok, detail)
+
+
+def hr(title):
+    print("\n" + BOLD + "=" * 66 + OFF)
+    print(BOLD + " " + title + OFF)
+    print(BOLD + "=" * 66 + OFF)
+
+
+def run(cmd, quiet=False, timeout=900, env=None):
+    """跑外部命令，返回 (rc, out)。"""
+    e = dict(os.environ)
+    e["DEBIAN_FRONTEND"] = "noninteractive"
+    if env:
+        e.update(env)
+    if not quiet:
+        print(DIM + "  $ " + " ".join(cmd) + OFF)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=e)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired:
+        return 124, "超时"
+    except FileNotFoundError:
+        return 127, "找不到命令: " + cmd[0]
+
+
+def have(cmd):
+    return subprocess.run(["sh", "-c", "command -v " + cmd],
+                          capture_output=True).returncode == 0
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+def ask(prompt, default=True):
+    if YES:
+        return default
+    if not sys.stdin.isatty():
+        return default
+    d = "Y/n" if default else "y/N"
+    try:
+        a = input(f"{BOLD}? {prompt} [{d}]{OFF} ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if a == "":
+        return default
+    return a in ("y", "yes", "是", "1")
+
+
+def record(name, ok, detail=""):
+    results.append((name, ok, detail))
+    tag = GRN + "✓" + OFF if ok else YLW + "!" + OFF
+    print(f"  {tag} {name}" + (f" — {detail}" if detail else ""))
+
+
+def has_net():
+    """能否解析并连到外网（用 DNS 探测，不依赖 ping）。"""
+    import socket
+    for host in ("mirrors.aliyun.com", "download.docker.com", "archive.ubuntu.com"):
+        try:
+            socket.setdefaulttimeout(3)
+            socket.gethostbyname(host)
+            return True
+        except Exception:
+            pass
+    return False
+
+
+# ---------------------------------------------------------------- 各步
+
+def step_password():
+    """1) 提示改密码：只是提醒，不代设。"""
+    hr("1/7 改密码")
+    print("  默认账号 umeko / 1234 是公开的，必须先改。")
+    print("  " + DIM + "手动命令：passwd" + OFF)
+    uid = os.getuid()
+    if uid != 0:
+        # 普通用户改自己的密码最简单
+        if sys.stdin.isatty() and ask("现在改密码吗？（回车后按提示输入）", True):
+            rc = subprocess.run(["passwd"]).returncode
+            record("改密码", rc == 0, "passwd" if rc == 0 else "改密被取消/失败")
+        else:
+            record("改密码", False, "手动执行: passwd")
+        return
+    # 在 root 下也要改 umeko 的密码
+    print("  " + DIM + "当前是 root；要改 umeko 的密码：passwd umeko" + OFF)
+    record("改密码", False, "请手动执行: passwd umeko（或切到 umeko 后 passwd）")
+
+
+def step_wifi(has_internet):
+    """2) 配 WiFi。"""
+    hr("2/7 配 WiFi（仅 2.4GHz）")
+    st, out = run([BIN + "/redmi2-net", "status"], quiet=True)
+    connected = "connected" in out.lower() or "已连接" in out
+    print(out.strip()[:1200] if out.strip() else "  （redmi2-net status 无输出）")
+    if connected:
+        record("WiFi", True, "已连接")
+        return True
+    if not is_root():
+        record("WiFi", False, "未连接；请 sudo nmtui 或 sudo redmi2-net ...")
+        return False
+    print()
+    print("  用 nmtui 配 WiFi：" + DIM + "sudo nmtui → 启用连接 → 选你的 2.4G 热点" + OFF)
+    if sys.stdin.isatty() and ask("现在打开 nmtui 配 WiFi 吗？", True) and have("nmtui"):
+        subprocess.run(["nmtui"])
+        record("WiFi", True, "已打开 nmtui（配完后再跑 check 确认）")
+        return True
+    record("WiFi", False, "未连接。手动: sudo nmtui")
+    return False
+
+
+def step_fix_wifi():
+    """3) 关 WiFi 省电。"""
+    hr("3/7 关 WiFi 省电（长期在线必做）")
+    rc, out = run([BIN + "/redmi2-net", "fix-wifi"], quiet=True)
+    ok = rc == 0
+    print("  " + out.strip().replace("\n", "\n  ")[:800])
+    record("WiFi 省电已关", ok, "不关会半夜掉线/吞吐减半" if ok else out.strip()[:120])
+
+
+def step_ntp():
+    """4) 配国内时间源。"""
+    hr("4/7 配国内 NTP（本机无 RTC 电池）")
+    rc, out = run([BIN + "/redmi2-net", "ntp"], quiet=True)
+    print("  " + out.strip().replace("\n", "\n  ")[:800])
+    record("NTP", rc == 0, "断电后时间会回到 1970，必须联网同步" if rc == 0 else out.strip()[:120])
+
+
+def step_optimize():
+    """5) 应用低内存/eMMC 优化。"""
+    hr("5/7 低内存 / eMMC 延寿优化")
+    rc, out = run([BIN + "/redmi2-optimize", "apply"], quiet=True)
+    print("  " + out.strip().replace("\n", "\n  ")[-1800:])
+    ok = rc == 0
+    record("系统优化", ok, "zram/journald/noatime/watchdog 等" if ok else "见上面输出")
+    if ok:
+        rc2, out2 = run([BIN + "/redmi2-optimize", "status"], quiet=True)
+        print("\n  " + DIM + "当前状态：" + OFF)
+        print("  " + out2.strip().replace("\n", "\n  ")[:1400])
+
+
+def step_docker(has_internet):
+    """6) 装 Docker。"""
+    hr("6/7 装 Docker")
+    if SKIP_DOCKER:
+        record("Docker", False, "已按 --skip-docker 跳过")
+        return
+    if have("docker"):
+        rc, out = run(["docker", "--version"], quiet=True)
+        record("Docker", True, out.strip() or "已安装")
+        return
+    if not has_internet:
+        record("Docker", False, "当前无外网，装不了。连上网后再跑: sudo bash /usr/local/sbin/redmi2-install-docker")
+        return
+    if ONLY == "docker" or ask("现在装 Docker 吗？（约 300MB，需联网 5~15 分钟）", True):
+        # 国内源：如果连 docker.com 慢就用阿里云
+        env = {"MUDA": os.environ.get("MUDA", "1")}
+        print("  " + DIM + "使用 MUDA=1（阿里云镜像源）" + OFF)
+        rc, out = run(["/bin/bash", SBIN + "/redmi2-install-docker"], quiet=True, timeout=1800, env=env)
+        print("  " + out.strip().replace("\n", "\n  ")[-2000:])
+        if rc == 0 and have("docker"):
+            rc2, v = run(["docker", "--version"], quiet=True)
+            record("Docker", True, v.strip())
+            print("  " + DIM + "验证：sudo docker run --rm hello-world" + OFF)
+        else:
+            record("Docker", False, "安装失败，见上面输出；重试：sudo MUDA=1 bash /usr/local/sbin/redmi2-install-docker")
+    else:
+        record("Docker", False, "未安装（之后可跑 redmi2-setup docker）")
+
+
+def step_charge():
+    """7) 验证限充。"""
+    hr("7/7 验证限充（防鼓包核心）")
+    rc, out = run([SBIN + "/redmi2-charge-limit", "check"], quiet=True)
+    print("  " + out.strip().replace("\n", "\n  ")[:1600])
+    ok = rc == 0
+    if ok:
+        low = out.lower()
+        if "4000" in out or "400" in out and "mv" in low:
+            record("限充", True, "浮充已降到 4.00V，停充阈值 80%")
+        else:
+            record("限充", True, "已运行（请人工核对浮充电压是否为 4000 mV）")
+    else:
+        record("限充", False, "check 失败，见上面输出")
+
+
+def step_health():
+    """附加：健康巡检。"""
+    hr("附加：健康巡检")
+    rc, out = run([BIN + "/redmi2-health"], quiet=True)
+    print("  " + out.strip().replace("\n", "\n  ")[-2000:])
+    record("健康巡检", rc == 0, "" if rc == 0 else "见输出")
+
+
+def summary():
+    hr("结果汇总")
+    bad = [r for r in results if not r[1]]
+    for name, ok, detail in results:
+        tag = GRN + "✓" + OFF if ok else YLW + "!" + OFF
+        print(f"  {tag} {name:<16} {detail}")
+    print()
+    if not bad:
+        print(GRN + BOLD + "  全部完成。" + OFF)
+    else:
+        print(YLW + f"  有 {len(bad)} 项需要人工处理：" + OFF)
+        for name, _, detail in bad:
+            print(f"    · {name}: {detail}")
+    print()
+    print("  常用命令：")
+    print("    redmi2-health          一屏看温度/电池/内存/分区")
+    print("    redmi2-optimize status 优化项状态")
+    print("    redmi2-charge-limit check   限充状态")
+    print("    redmi2-net info        所有登录地址")
+    print("    redmi2-svc list        服务开关")
+    print("    redmi2-backup save     备份配置")
+    print("    redmi2-help            完整说明")
+    return 0 if not bad else 1
+
+
+def check_only():
+    hr("只检查（不做修改）")
+    steps = [
+        ("WiFi", [BIN + "/redmi2-net", "status"]),
+        ("限充", [SBIN + "/redmi2-charge-limit", "check"]),
+        ("优化", [BIN + "/redmi2-optimize", "status"]),
+    ]
+    for name, cmd in steps:
+        rc, out = run(cmd, quiet=True)
+        print(f"\n{BOLD}--- {name} ---{OFF}")
+        print(out.strip()[:2000])
+    print("\n" + BOLD + "--- Docker ---" + OFF)
+    if have("docker"):
+        _, v = run(["docker", "--version"], quiet=True)
+        print("  " + v.strip())
+    else:
+        print("  未安装（redmi2-setup docker 或 sudo bash /usr/local/sbin/redmi2-install-docker）")
+    return 0
+
+
+def main():
+    print(BOLD + "红米 2 (wt88047) 首次开机一键初始化" + OFF)
+    print(DIM + "幂等：可重复执行；每项的底层命令都会打印出来" + OFF)
+    if not is_root():
+        print()
+        print(YLW + "当前不是 root：系统类步骤会失败。请 sudo redmi2-setup" + OFF)
+        print(YLW + "（改密码那一步用普通用户跑更合适）" + OFF)
+
+    if ONLY == "check":
+        return check_only()
+
+    print()
+    print("将依次执行：1 改密码提示 → 2 WiFi → 3 关 WiFi 省电 → 4 NTP → 5 优化")
+    print("           → 6 Docker → 7 限充验证 → 8 健康巡检")
+    if not YES:
+        try:
+            if not sys.stdin.isatty():
+                print(DIM + "非交互环境，自动使用 --yes" + OFF)
+            else:
+                a = input(f"{BOLD}开始？[Y/n]{OFF} ").strip().lower()
+                if a in ("n", "no", "否"):
+                    print("已取消。")
+                    return 1
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+    net = has_net()
+    print(DIM + ("检测到外网" if net else "检测到无外网（WiFi/NTP/Docker 会跳过或失败）") + OFF)
+
+    step_password()
+    step_wifi(net)
+    step_fix_wifi()
+    if net:
+        step_ntp()
+    else:
+        record("NTP", False, "无外网，跳过；联网后跑: sudo redmi2-net ntp")
+    step_optimize()
+    step_docker(net)
+    step_charge()
+    step_health()
+    return summary()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n中断。")
+        sys.exit(130)

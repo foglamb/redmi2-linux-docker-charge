@@ -72,13 +72,21 @@ echo.
 echo 登录：USB串口(ttyGS0/COMx, 115200, 免密) 或 ssh umeko@192.168.100.1
 echo       默认账号 umeko / 1234，登录后第一件事：passwd
 echo.
-echo 刷完按顺序执行（详见 README.md）：
+echo 登录后跑这一条，把初始化全做完（幂等，可重复跑）：
+echo     redmi2-setup              ^(交互式^)
+echo     sudo redmi2-setup --yes   ^(非交互全自动^)
+echo     redmi2-setup check        ^(只看状态不改^)
+echo.
+echo 它会依次做：改密码提示 -^> WiFi -^> 关 WiFi 省电 -^> 国内 NTP -^>
+echo             低内存优化 -^> 装 Docker -^> 限充验证 -^> 健康巡检
+echo.
+echo 想手动逐项做（等价命令）：
 echo   1) passwd                          改密码
-echo   2) nmtui                           配 WiFi
+echo   2) sudo nmtui                      配 WiFi
 echo   3) sudo redmi2-net fix-wifi        关 WiFi 省电
 echo   4) sudo redmi2-net ntp             配国内时间源
 echo   5) sudo redmi2-optimize apply      应用优化
-echo   6) sudo redmi2-install-docker      装 Docker
+echo   6) sudo MUDA=1 bash /usr/local/sbin/redmi2-install-docker
 echo   7) sudo redmi2-charge-limit check  确认限充生效
 echo.
 echo 速查：redmi2-help

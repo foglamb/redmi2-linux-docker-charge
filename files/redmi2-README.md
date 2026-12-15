@@ -20,6 +20,21 @@ passwd
 
 看所有可用地址：`redmi2-net info`
 
+## 一·五、一键初始化（推荐）
+
+上面这些步骤可以一条命令做完（幂等，可重复跑）：
+
+```bash
+redmi2-setup            # 交互式，逐项确认
+sudo redmi2-setup --yes # 非交互全自动
+redmi2-setup check      # 只看当前状态，不改任何东西
+redmi2-setup docker     # 只装 Docker
+```
+
+它会依次做：改密码提示 → WiFi → 关 WiFi 省电 → 国内 NTP → 低内存优化 →
+装 Docker → 限充验证 → 健康巡检，最后给出结果汇总。
+每一项都会打印底层命令，失败也不会中断后续项。
+
 ## 二、配 WiFi
 
 ```bash
@@ -236,6 +251,7 @@ sudo redmi2-backup df             # 磁盘占用汇总
 | 命令 | 作用 |
 | --- | --- |
 | `redmi2-health` | 健康巡检 |
+| `redmi2-setup` | **首次开机一键初始化**（交互式；`--yes` 全自动，`check` 只查） |
 | `redmi2-optimize apply\|status\|revert` | 低内存/eMMC 优化 |
 | `redmi2-charge-limit check\|auto\|apply\|restore` | 限充 |
 | `redmi2-net status\|fix-wifi\|ntp\|info` | 网络 |

@@ -19,6 +19,7 @@
 #   scripts/redmi2-svc
 #   scripts/redmi2-backup
 #   scripts/redmi2-help
+#   scripts/redmi2-setup
 #   files/redmi2-*.service  files/redmi2-*.timer  files/redmi2-README.md
 #   fw/msm8916-firmware.tar.gz           （可选；没有则跳过固件）
 set -euo pipefail
@@ -120,7 +121,8 @@ write_file "$BASE/scripts/redmi2-net"           /usr/local/bin/redmi2-net 010075
 write_file "$BASE/scripts/redmi2-svc"           /usr/local/bin/redmi2-svc 0100755
 write_file "$BASE/scripts/redmi2-backup"        /usr/local/bin/redmi2-backup 0100755
 write_file "$BASE/scripts/redmi2-help"          /usr/local/bin/redmi2-help 0100755
-echo "    8 个脚本已写入"
+write_file "$BASE/scripts/redmi2-setup"         /usr/local/bin/redmi2-setup 0100755
+echo "    9 个脚本已写入"
 
 # --- 4. systemd 单元 ---
 echo "==> systemd 单元"
