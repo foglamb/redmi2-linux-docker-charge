@@ -47,16 +47,44 @@
 
 ---
 
-## 2. 刷机
+## 2. 刷机（一次性做完）
+
+分区布局是 **extlinux 变体**，三个分区各有用途，**别搞混**：
+
+| 阶段 | 用哪个 fastboot | 命令 | 写进哪个分区 |
+| --- | --- | --- | --- |
+| ① 装引导 | **原厂** fastboot（音量下+电源） | `fastboot flash boot lk2nd-msm8916.img` | `boot` |
+| ② 装系统 | **lk2nd 的** fastboot（重启后再按音量下+电源） | `fastboot flash system bootfs.img` | `system` |
+| ③ 装根文件系统 | 同上 | `fastboot flash userdata rootfs.img` | `userdata`（清数据） |
+
+> ⚠️ **`bootfs.img` 是刷到 `system`，不是 `boot`。** `boot` 分区在装了 lk2nd 之后
+> 属于引导链，把 64MB 的 ext2 写进去会直接开不了机。
+
+**手机端建议直接跑包里的脚本**（会自动等设备、校验 SHA256、分两阶段提示）：
 
 ```bash
-# 1) 原厂 fastboot（关机，音量下 + 电源）
+# Linux / macOS
+sudo bash flash.sh
+
+# 只想换 rootfs（保留 lk2nd 和 bootfs，比如重装系统）
+sudo bash flash.sh --rootfs-only
+```
+
+```bat
+:: Windows（双击或 cmd 里运行）
+flash.bat
+```
+
+**自己手动敲**（等价）：
+
+```bash
+# 1) 原厂 fastboot
 fastboot flash boot lk2nd-msm8916.img
 fastboot reboot        # 重启时按住音量下，进 lk2nd 的 fastboot
 
 # 2) lk2nd fastboot 里
 fastboot flash system bootfs.img
-fastboot flash userdata rootfs.img      # ← 用注入后的镜像，见 §3
+fastboot flash userdata rootfs.img
 fastboot reboot
 ```
 
@@ -69,55 +97,71 @@ fastboot reboot
 0d63d0cb26c843426d99d679bbe45e612892f47bfe771e77eb8b54e3fea853cc
 ```
 
+> 刷之前确认手机电量 >50%，USB 线是**数据线**（很多充电线只有供电）。
+> 刷 `userdata` 会清空手机上的一切数据（包括原来的 Android）。
+
 ---
 
-## 3. 刷机前先在电脑上注入（强烈建议）
+## 3. 自己从官方包生成（或改完重新打包）
 
-原始包的两个硬伤：没有 WiFi 固件；没有限充。下面的脚本离线改 rootfs，不需要挂载、不需要 root：
+**最省事**：直接用仓库 `out/redmi2-wt88047-ubuntu2404-pkg.tar.gz`（已经注入好）。
+要自己从官方 v2.0 包重新做一遍：
 
 ```bash
-# 目录结构（本仓库已备好）：
-#   scripts/redmi2-charge-limit
-#   scripts/redmi2-install-docker.sh
-#   scripts/redmi2-inject-image.sh
-#   scripts/img2simg.py
-#   files/*.service  files/*.timer
+# 需要：python3、e2fsprogs(debugfs/e2fsck)、tar、zip（不需要 root，不需要 mount）
+bash scripts/redmi2-pack.sh \
+     /path/to/umeko-wt88047+vivo-y23l-ubuntu24.04-v2.0-extlinux.zip \
+     /path/to/msm8916-firmware.tar.gz \
+     ./out
+```
 
-# 固件不随本仓库分发（高通专有，不可再分发），请自行下载到 fw/：
-#   来源：https://github.com/umeiko/umeko-linux-phones-firmwares/releases/tag/msm8916-20260907
-#   文件：msm8916-firmware.tar.gz  (28,496,672 B)
-#   SHA256: bfc8089a02b3a808d323f0ea5f12aa9d8b702faf0a25af65e7463ffc411f84a1
+这一条命令做四件事：解包官方镜像 → 注入脚本/单元/固件/文档 → raw 转 sparse → 组装
+`flash.sh`/`flash.bat`/`README.md`/`SHA256SUMS` 并打成 tar.gz。
+
+固件不随本仓库分发（高通专有，不可再分发），需自行下载：
+
+```bash
+# 来源：https://github.com/umeiko/umeko-linux-phones-firmwares/releases/tag/msm8916-20260907
+# 文件：msm8916-firmware.tar.gz  (28,496,672 B)
+# SHA256: bfc8089a02b3a808d323f0ea5f12aa9d8b702faf0a25af65e7463ffc411f84a1
 mkdir -p fw
 curl -L -o fw/msm8916-firmware.tar.gz \
   https://github.com/umeiko/umeko-linux-phones-firmwares/releases/download/msm8916-20260907/msm8916-firmware.tar.gz
 sha256sum -c <<< "bfc8089a02b3a808d323f0ea5f12aa9d8b702faf0a25af65e7463ffc411f84a1  fw/msm8916-firmware.tar.gz"
+```
 
-bash scripts/redmi2-inject-image.sh \
-     /path/to/umeko/rootfs.img \
-     ./rootfs-injected.raw
+**只想注入不想打包**：
 
+```bash
+bash scripts/redmi2-inject-image.sh <原rootfs.img> ./rootfs-injected.raw
 python3 scripts/img2simg.py ./rootfs-injected.raw ./rootfs.img
 ```
 
-`img2simg.py` 的输出可以直接 `fastboot flash userdata ./rootfs.img`。
-输出前请确认 `sparse 写出: ... N chunks, M blocks` 里的 M 等于原始镜像的块数
-（本脚本会自己打出这行；对不上就是 bug，别拿去刷）。
+`img2simg.py` 输出前请确认 `sparse 写出: ... N chunks, M blocks` 里的 M 等于原始镜像
+的块数（对不上就是 bug，别拿去刷）。
 
 注入的东西：
 
 | 路径 | 作用 |
 | --- | --- |
 | `/usr/local/sbin/redmi2-charge-limit` | 限充工具（apply / auto / stop / resume / check / restore） |
-| `/usr/local/sbin/redmi2-install-docker` | 一键装 docker-ce + zram + 内核模块配置 |
-| `/etc/systemd/system/redmi2-charge-limit.service` | 开机把浮充电压设为 4.00V，≥80% 停充（含禁用自动再充），≤75% 恢复 |
-| `/etc/systemd/system/redmi2-charge-limit.timer` | 每 5 分钟再跑一次同一个 service（纠正手动改动/异常复位） |
-| `/etc/modules-load.d/redmi2-charge.conf` | 开机加载 `i2c-dev`、`smb1360` |
-| `/etc/modules-load.d/redmi2-docker.conf` | 开机加载 overlay/br_netfilter/nf_tables/veth/bridge |
-| `/usr/lib/firmware/wcnss.*`、`wlan/prima/*`、`qcom/apq8016/*` | WiFi 与 modem 固件（**注意 `/lib` 是软链，真实路径在 `/usr/lib`**） |
+| `/usr/local/sbin/redmi2-install-docker` | 一键装 docker-ce |
+| `/usr/local/bin/redmi2-{health,optimize,net,svc,backup,help}` | 巡检/优化/网络/服务开关/备份/说明 |
+| `/etc/systemd/system/redmi2-charge-limit.service` | 开机设 4.00V 浮充，≥80% 停充（含禁自动再充），≤75% 恢复 |
+| `/etc/systemd/system/redmi2-charge-limit.timer` | 每 5 分钟纠偏 |
+| `/etc/systemd/system/redmi2-zram.service` | 开机建 zram 交换 |
+| `/etc/systemd/system/redmi2-health.timer` | 每 10 分钟健康巡检 |
+| `/etc/systemd/system/redmi2-optimize.service` | 开机跑一次优化 |
+| `/etc/systemd/system.conf.d/10-watchdog.conf` | PM8916 看门狗 30s |
+| `/etc/systemd/journald.conf.d/90-redmi2.conf` | 日志内存化（省 eMMC） |
+| `/etc/sysctl.d/90-redmi2-{memory,docker}.conf` | swappiness/脏页 + ip_forward |
+| `/etc/modules-load.d/redmi2-{charge,docker,zram}.conf` | 开机加载模块 |
+| `/usr/lib/firmware/**` | 43 个文件：WiFi 与 modem 固件（**`/lib` 是软链，真实路径在 `/usr/lib`**） |
+| `/usr/share/doc/redmi2/README.md` | 手机上能 `redmi2-help` 看的中文说明 |
 
 **实测记录**（在真实 v2.0 镜像上跑过）：注入后 `/usr/lib/firmware/wcnss.mdt`、
 `WCNSS_qcom_wlan_nv.bin` 就位，unit 软链建好，脚本权限 0755，rootfs UUID 保持不变
-（`93afcbbe-…`，与 extlinux 的 `root=UUID=` 一致）。
+（`93afcbbe-…`，与 extlinux 的 `root=UUID=` 一致），`e2fsck -fn` 通过。
 
 ---
 

@@ -215,8 +215,17 @@ sudo redmi2-backup df             # 磁盘占用汇总
 
 ## 十一、重新刷机 / 救砖
 
-- 刷机包里的 `flash.sh`（Linux）或 `flash.bat`（Windows）分两阶段，中间要
-  按住音量下进 lk2nd 的 fastboot。
+刷机包里的 `flash.sh`（Linux）或 `flash.bat`（Windows）会自动分两阶段，
+中间要按住音量下进 lk2nd 的 fastboot。三个分区别搞混：
+
+| 阶段 | 命令 | 写进哪 |
+| --- | --- | --- |
+| 原厂 fastboot | `fastboot flash boot lk2nd-msm8916.img` | `boot` |
+| lk2nd fastboot | `fastboot flash system bootfs.img` | `system`（不是 boot！） |
+| lk2nd fastboot | `fastboot flash userdata rootfs.img` | `userdata`（清数据） |
+
+只想换系统、保留 lk2nd：`sudo bash flash.sh --rootfs-only`
+
 - 救砖：lk2nd 不动原厂 bootloader，最差也能进原厂 fastboot（音量下+电源），
   `fastboot flash boot <原厂boot.img>` 即可恢复。
 - 刷回 Android：小米官方线刷包（MiFlash）。
