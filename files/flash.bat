@@ -1,93 +1,92 @@
 @echo off
-chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
 echo ============================================================
-echo  çº¢ç±³ 2 (wt88047) åˆ· umeko Ubuntu 24.04
-echo  å·²é¢„ç½®ï¼šé™å……(4.00V/80%%åœå……/45Cä¿æŠ¤)ã€ä½å†…å­˜ä¼˜åŒ–ã€WiFiå›ºä»¶
+echo  ºìÃ× 2 (wt88047) Ë¢ umeko Ubuntu 24.04
+echo  ÒÑÔ¤ÖÃ£ºÏŞ³ä(4.00V/80%%Í£³ä/45C±£»¤)¡¢µÍÄÚ´æÓÅ»¯¡¢WiFi¹Ì¼ş
 echo ============================================================
 echo.
-echo åˆ†åŒºå¸ƒå±€ï¼šboot=lk2nd   system=bootfs   userdata=rootfs
+echo ·ÖÇø²¼¾Ö£ºboot=lk2nd   system=bootfs   userdata=rootfs
 echo.
 
 where fastboot >nul 2>nul
 if errorlevel 1 (
-    echo [é”™è¯¯] æ‰¾ä¸åˆ° fastboot.exe
-    echo è¯·ä¸‹è½½ platform-tools å¹¶æŠŠæœ¬ç›®å½•æ”¾è¿›åŒä¸€æ–‡ä»¶å¤¹ï¼Œæˆ–æŠŠå®ƒåŠ åˆ° PATHï¼š
+    echo [´íÎó] ÕÒ²»µ½ fastboot.exe
+    echo ÇëÏÂÔØ platform-tools ²¢°Ñ±¾Ä¿Â¼·Å½øÍ¬Ò»ÎÄ¼ş¼Ğ£¬»ò°ÑËü¼Óµ½ PATH£º
     echo   https://developer.android.com/tools/releases/platform-tools
     pause
     exit /b 1
 )
 
-if not exist "lk2nd-msm8916.img" ( echo [é”™è¯¯] ç¼º lk2nd-msm8916.img & pause & exit /b 1 )
-if not exist "bootfs.img"        ( echo [é”™è¯¯] ç¼º bootfs.img & pause & exit /b 1 )
-if not exist "rootfs.img"        ( echo [é”™è¯¯] ç¼º rootfs.img & pause & exit /b 1 )
+if not exist "lk2nd-msm8916.img" ( echo [´íÎó] È± lk2nd-msm8916.img & pause & exit /b 1 )
+if not exist "bootfs.img"        ( echo [´íÎó] È± bootfs.img & pause & exit /b 1 )
+if not exist "rootfs.img"        ( echo [´íÎó] È± rootfs.img & pause & exit /b 1 )
 
-echo ============ ç¬¬ 1 é˜¶æ®µï¼šåŸå‚ fastboot åˆ· lk2nd ============
-echo ã€æ“ä½œã€‘æ‰‹æœºå…³æœºï¼ŒæŒ‰ä½ã€éŸ³é‡ä¸‹ + ç”µæºã€‘ç›´åˆ°å‡ºç° fastboot ç”»é¢ï¼Œæ’ USB
+echo ============ µÚ 1 ½×¶Î£ºÔ­³§ fastboot Ë¢ lk2nd ============
+echo ¡¾²Ù×÷¡¿ÊÖ»ú¹Ø»ú£¬°´×¡¡¾ÒôÁ¿ÏÂ + µçÔ´¡¿Ö±µ½³öÏÖ fastboot »­Ãæ£¬²å USB
 echo.
 pause
 fastboot devices
 echo.
-echo æ­£åœ¨åˆ· lk2nd åˆ° boot åˆ†åŒº...
+echo ÕıÔÚË¢ lk2nd µ½ boot ·ÖÇø...
 fastboot flash boot lk2nd-msm8916.img
 if errorlevel 1 (
-    echo æ™®é€š flash å¤±è´¥ï¼Œæ”¹ç”¨ flash:raw é‡è¯•...
+    echo ÆÕÍ¨ flash Ê§°Ü£¬¸ÄÓÃ flash:raw ÖØÊÔ...
     fastboot flash:raw boot lk2nd-msm8916.img
 )
 if errorlevel 1 (
-    echo [é”™è¯¯] åˆ· lk2nd å¤±è´¥ã€‚è¯·ç¡®è®¤ï¼šé©±åŠ¨å·²è£…ã€USB çº¿æ˜¯æ•°æ®çº¿ã€çœŸçš„åœ¨ fastboot æ¨¡å¼
+    echo [´íÎó] Ë¢ lk2nd Ê§°Ü¡£ÇëÈ·ÈÏ£ºÇı¶¯ÒÑ×°¡¢USB ÏßÊÇÊı¾İÏß¡¢ÕæµÄÔÚ fastboot Ä£Ê½
     pause
     exit /b 1
 )
 
 echo.
-echo lk2nd å·²åˆ·å…¥ã€‚ç°åœ¨é‡å¯æ‰‹æœºã€‚
+echo lk2nd ÒÑË¢Èë¡£ÏÖÔÚÖØÆôÊÖ»ú¡£
 fastboot reboot
 echo.
-echo ============ ç¬¬ 2 é˜¶æ®µï¼šlk2nd fastboot åˆ· system+userdata ============
-echo ã€æ“ä½œã€‘æ‰‹æœºé‡å¯å‡ºç° lk2nd ç”»é¢åï¼ŒæŒ‰ä½ã€éŸ³é‡ä¸‹ + ç”µæºã€‘è¿›å…¥ lk2nd çš„ fastboot
-echo         ç­‰å‡ ç§’è®© USB é‡æ–°æšä¸¾
+echo ============ µÚ 2 ½×¶Î£ºlk2nd fastboot Ë¢ system+userdata ============
+echo ¡¾²Ù×÷¡¿ÊÖ»úÖØÆô³öÏÖ lk2nd »­Ãæºó£¬°´×¡¡¾ÒôÁ¿ÏÂ + µçÔ´¡¿½øÈë lk2nd µÄ fastboot
+echo         µÈ¼¸ÃëÈÃ USB ÖØĞÂÃ¶¾Ù
 echo.
 pause
 fastboot devices
 echo.
 
-echo æ­£åœ¨åˆ· bootfs åˆ° system åˆ†åŒº...
+echo ÕıÔÚË¢ bootfs µ½ system ·ÖÇø...
 fastboot flash system bootfs.img
-if errorlevel 1 ( echo [é”™è¯¯] åˆ· system å¤±è´¥ & pause & exit /b 1 )
+if errorlevel 1 ( echo [´íÎó] Ë¢ system Ê§°Ü & pause & exit /b 1 )
 
-echo æ­£åœ¨åˆ· rootfs åˆ° userdataï¼ˆä¼šæ¸…ç©ºç”¨æˆ·æ•°æ®ï¼‰...
+echo ÕıÔÚË¢ rootfs µ½ userdata£¨»áÇå¿ÕÓÃ»§Êı¾İ£©...
 fastboot flash userdata rootfs.img
-if errorlevel 1 ( echo [é”™è¯¯] åˆ· userdata å¤±è´¥ & pause & exit /b 1 )
+if errorlevel 1 ( echo [´íÎó] Ë¢ userdata Ê§°Ü & pause & exit /b 1 )
 
-echo é‡å¯è¿›ç³»ç»Ÿ...
+echo ÖØÆô½øÏµÍ³...
 fastboot reboot
 
 echo.
-echo ============ å®Œæˆ ============
-echo é¦–æ¬¡å¼€æœºè¦ 1~3 åˆ†é’Ÿï¼ˆä¼šæ‰©åˆ†åŒºï¼Œå±å¹•é»‘ç€æ˜¯æ­£å¸¸çš„ï¼‰
+echo ============ Íê³É ============
+echo Ê×´Î¿ª»úÒª 1~3 ·ÖÖÓ£¨»áÀ©·ÖÇø£¬ÆÁÄ»ºÚ×ÅÊÇÕı³£µÄ£©
 echo.
-echo ç™»å½•ï¼šUSBä¸²å£(ttyGS0/COMx, 115200, å…å¯†) æˆ– ssh umeko@192.168.100.1
-echo       é»˜è®¤è´¦å· umeko / 1234ï¼Œç™»å½•åç¬¬ä¸€ä»¶äº‹ï¼špasswd
+echo µÇÂ¼£ºUSB´®¿Ú(ttyGS0/COMx, 115200, ÃâÃÜ) »ò ssh umeko@192.168.100.1
+echo       Ä¬ÈÏÕËºÅ umeko / 1234£¬µÇÂ¼ºóµÚÒ»¼şÊÂ£ºpasswd
 echo.
-echo ç™»å½•åè·‘è¿™ä¸€æ¡ï¼ŒæŠŠåˆå§‹åŒ–å…¨åšå®Œï¼ˆå¹‚ç­‰ï¼Œå¯é‡å¤è·‘ï¼‰ï¼š
-echo     redmi2-setup              ^(äº¤äº’å¼^)
-echo     sudo redmi2-setup --yes   ^(éäº¤äº’å…¨è‡ªåŠ¨^)
-echo     redmi2-setup check        ^(åªçœ‹çŠ¶æ€ä¸æ”¹^)
+echo µÇÂ¼ºóÅÜÕâÒ»Ìõ£¬°Ñ³õÊ¼»¯È«×öÍê£¨ÃİµÈ£¬¿ÉÖØ¸´ÅÜ£©£º
+echo     redmi2-setup              ^(½»»¥Ê½^)
+echo     sudo redmi2-setup --yes   ^(·Ç½»»¥È«×Ô¶¯^)
+echo     redmi2-setup check        ^(Ö»¿´×´Ì¬²»¸Ä^)
 echo.
-echo å®ƒä¼šä¾æ¬¡åšï¼šæ”¹å¯†ç æç¤º -^> WiFi -^> å…³ WiFi çœç”µ -^> å›½å†… NTP -^>
-echo             ä½å†…å­˜ä¼˜åŒ– -^> è£… Docker -^> é™å……éªŒè¯ -^> å¥åº·å·¡æ£€
+echo Ëü»áÒÀ´Î×ö£º¸ÄÃÜÂëÌáÊ¾ -^> WiFi -^> ¹Ø WiFi Ê¡µç -^> ¹úÄÚ NTP -^>
+echo             µÍÄÚ´æÓÅ»¯ -^> ×° Docker -^> ÏŞ³äÑéÖ¤ -^> ½¡¿µÑ²¼ì
 echo.
-echo æƒ³æ‰‹åŠ¨é€é¡¹åšï¼ˆç­‰ä»·å‘½ä»¤ï¼‰ï¼š
-echo   1) passwd                          æ”¹å¯†ç 
-echo   2) sudo nmtui                      é… WiFi
-echo   3) sudo redmi2-net fix-wifi        å…³ WiFi çœç”µ
-echo   4) sudo redmi2-net ntp             é…å›½å†…æ—¶é—´æº
-echo   5) sudo redmi2-optimize apply      åº”ç”¨ä¼˜åŒ–
+echo ÏëÊÖ¶¯ÖğÏî×ö£¨µÈ¼ÛÃüÁî£©£º
+echo   1) passwd                          ¸ÄÃÜÂë
+echo   2) sudo nmtui                      Åä WiFi
+echo   3) sudo redmi2-net fix-wifi        ¹Ø WiFi Ê¡µç
+echo   4) sudo redmi2-net ntp             Åä¹úÄÚÊ±¼äÔ´
+echo   5) sudo redmi2-optimize apply      Ó¦ÓÃÓÅ»¯
 echo   6) sudo MUDA=1 bash /usr/local/sbin/redmi2-install-docker
-echo   7) sudo redmi2-charge-limit check  ç¡®è®¤é™å……ç”Ÿæ•ˆ
+echo   7) sudo redmi2-charge-limit check  È·ÈÏÏŞ³äÉúĞ§
 echo.
-echo é€ŸæŸ¥ï¼šredmi2-help
+echo ËÙ²é£ºredmi2-help
 pause

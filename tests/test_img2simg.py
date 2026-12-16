@@ -39,8 +39,15 @@ def decode(path):
         assert magic == 0xED26FF3A, 'magic 不对: %x' % magic
         parts = []
         nsum = 0
-        for _ in range(chunks):
-            t, _, n, _ = struct.unpack('<HHII', f.read(12))
+        bad_tsz = []
+        for ci in range(chunks):
+            t, _, n, tsz = struct.unpack('<HHII', f.read(12))
+            # total_sz 是「整个 chunk 的字节数」，必须含 12 字节 chunk 头：
+            #   RAW=12+n*blksize   DONT_CARE=12   FILL/CRC=16
+            want = {0xCAC1: 12 + n * blksz, 0xCAC2: 16,
+                    0xCAC3: 12, 0xCAC4: 16}.get(t)
+            if want is not None and tsz != want:
+                bad_tsz.append((ci, hex(t), n, tsz, want))
             nsum += n
             if t == 0xCAC1:
                 parts.append(f.read(n * blksz))
@@ -54,7 +61,7 @@ def decode(path):
                 parts.append(bytes(n * blksz))
             else:
                 raise AssertionError('未知 chunk 0x%x' % t)
-    return total, nsum, b''.join(parts), os.path.getsize(path)
+    return total, nsum, b''.join(parts), os.path.getsize(path), bad_tsz
 
 
 def rand(n):
@@ -88,7 +95,7 @@ def main():
             check('%s: 转换成功' % name, r.returncode == 0, r.stderr[-200:])
             if r.returncode:
                 continue
-            total, nsum, dec, _ = decode(sp)
+            total, nsum, dec, _, bad_tsz = decode(sp)
             exp = (len(data) + BLK - 1) // BLK
             # 三项都必须相等：头部块数、各 chunk 累计块数、文件实际块数
             check('%s: 头部块数=%d' % (name, exp), total == exp, 'total=%d' % total)
@@ -96,6 +103,10 @@ def main():
                   'nsum=%d total=%d' % (nsum, total))
             check('%s: 数据还原一致' % name,
                   dec.rstrip(b'\0') == data.rstrip(b'\0'))
+            # 回归：total_sz 漏算 12 字节头会让 fastboot 报
+            # "Invalid sparse file format at data block" 直接拒刷
+            check('%s: 每个 chunk 的 total_sz 正确' % name, not bad_tsz,
+                  str(bad_tsz[:3]))
     finally:
         for p in (raw, sp):
             if os.path.exists(p):

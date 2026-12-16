@@ -16,6 +16,18 @@ BLK = 4096
 WINDOW_BLKS = 256          # 1MB 原始数据一个 raw chunk
 MAGIC = 0xED26FF3A
 ZERO = bytes(BLK)
+CHUNK_HDR = 12             # chunk 头长度，total_sz 必须把它算进去
+
+# 字段语义（AOSP libsparse，已被 fastboot/simg2img 实测钉死）：
+#   chunk_header = {chunk_type u16, reserved u16, chunk_sz u32, total_sz u32}
+#   total_sz 是「整个 chunk 的字节数」，**包含 12 字节头本身**。
+#     RAW (0xCAC1):        total_sz = 12 + chunk_sz * blk_size
+#     DONT_CARE (0xCAC3):  total_sz = 12            （没有数据体）
+#     FILL (0xCAC2):       total_sz = 12 + 4
+#     CRC32 (0xCAC4):      total_sz = 12 + 4
+# 写成 chunk_sz*blk_size（漏掉头）或给 DONT_CARE 写 0/块字节数，都会让
+# fastboot 直接报 "Invalid sparse file format at data block" /
+# "don't care size ... is not a multiple of the block size" 而拒刷。
 
 
 def main(src, dst):
@@ -39,7 +51,8 @@ def main(src, dst):
             if not raw_buf:
                 return
             payload = b''.join(raw_buf)
-            out.write(struct.pack('<HHII', 0xCAC1, 0, raw_blks, len(payload)))
+            out.write(struct.pack('<HHII', 0xCAC1, 0, raw_blks,
+                                  CHUNK_HDR + len(payload)))
             out.write(payload)
             chunks += 1
             raw_buf = []
@@ -66,7 +79,7 @@ def main(src, dst):
                     f.seek(-BLK, os.SEEK_CUR)   # 退回，留给外层处理
                     break
                 j += 1
-            out.write(struct.pack('<HHII', 0xCAC3, 0, j - i, 0))
+            out.write(struct.pack('<HHII', 0xCAC3, 0, j - i, CHUNK_HDR))
             chunks += 1
             i = j
 

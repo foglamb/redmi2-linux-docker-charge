@@ -11,6 +11,7 @@
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,19 @@ def read(p):
         return f.read()
 
 
+def read_bat(p):
+    """flash.bat 是 GBK 编码（中文 Windows 的 cmd 只认 GBK，UTF-8 会乱码
+    并把中文片段当命令执行）。旧版用了 UTF-8 → 用户看到
+    'heck' 不是内部或外部命令 之类的报错。这里按 GBK 读，读不到再退回 UTF-8。"""
+    raw = open(p, "rb").read()
+    for enc in ("gbk", "utf-8"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("gbk", "replace")
+
+
 def sh(cmd, args=None, timeout=120, env=None):
     e = dict(os.environ)
     if env:
@@ -61,7 +75,7 @@ def bash_syntax(path):
 print("\n=== 1. flash.sh 分区映射（回归：bootfs 必须刷 system）===")
 
 sh_txt = read(FLASH)
-bat_txt = read(FLASHBAT)
+bat_txt = read_bat(FLASHBAT)
 
 # 抽出所有 `fastboot flash <分区> <文件>` 的映射
 def mappings(txt):
@@ -89,6 +103,23 @@ check("两个刷机脚本映射一致", msh == mbat, f"{msh} vs {mbat}")
 
 check("flash.sh 语法正确", bash_syntax(FLASH))
 check("flash.bat 非空且含 pause（不会闪退）", "pause" in bat_txt.lower() and len(bat_txt) > 500)
+
+# --- 回归: flash.bat 必须 GBK 编码 + CRLF ---
+# 中文 Windows 的 cmd 按 GBK 读 .bat；旧版用 UTF-8/LF，用户会看到
+#   'heck' 不是内部或外部命令 / '鍦ㄥ埛' 不是内部或外部命令
+# 这类乱码报错，刷机脚本在中途就断了。
+_raw_bat = open(FLASHBAT, "rb").read()
+try:
+    _raw_bat.decode("gbk")
+    _gbk_ok = True
+except UnicodeDecodeError:
+    _gbk_ok = False
+check("flash.bat 能用 GBK 解码（中文 Windows 不乱码）", _gbk_ok)
+check("flash.bat 不含 UTF-8 BOM", not _raw_bat.startswith(b"\xef\xbb\xbf"))
+check("flash.bat 用 CRLF 换行", _raw_bat.count(b"\r\n") > 50
+      and _raw_bat.count(b"\n") == _raw_bat.count(b"\r\n"))
+# 用了 GBK 就不该再 chcp 65001（会把已经正确的 GBK 输出再解释成 UTF-8）
+check("flash.bat 不切 65001 码页", b"chcp 65001" not in _raw_bat)
 
 check("flash.sh 支持 --rootfs-only", "--rootfs-only" in sh_txt)
 check("flash.sh 有 lk2nd 模式检测", "is_lk2nd" in sh_txt and "max-fetch-size" in sh_txt)
@@ -174,10 +205,14 @@ check("publish --dry-run 退出码 0", r.returncode == 0, f"rc={r.returncode} {r
 check("publish --dry-run 打印将要执行的动作", "将执行" in r.stdout, r.stdout[-200:])
 
 # 无凭据降级：需要真实包存在才走到那一步；没有就跳过
+# HOME 也要隔离 —— 否则 gh 会读到真实 ~/.config/gh/hosts.yml 的登录态，
+# 测试就从"无凭据"变成"已登录"，这条降级路径反而测不到。
 PKG = os.path.abspath(os.path.join(ROOT, "..", "out", "redmi2-wt88047-ubuntu2404-pkg.tar.gz"))
 if os.path.isfile(PKG):
+    nohome = tempfile.mkdtemp(prefix="nohome-")
     r = sh("bash", [PUBLISH, "--asset-only", "--tag", "v9.9-test"], timeout=300,
-           env={"PATH": "/usr/bin:/bin", "GH_TOKEN": "", "GITHUB_TOKEN": ""})
+           env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": nohome,
+                "GH_TOKEN": "", "GITHUB_TOKEN": ""})
     check("publish 无凭据：退出码 0", r.returncode == 0, f"rc={r.returncode}")
     check("publish 无凭据：给出手动上传 3 步",
           "手动上传只需 3 步" in r.stdout and "releases/new" in r.stdout,
@@ -187,6 +222,7 @@ if os.path.isfile(PKG):
     note = os.path.join(os.path.dirname(PKG), "RELEASE-v9.9-test.md")
     if os.path.isfile(note):
         os.remove(note)
+    shutil.rmtree(nohome, ignore_errors=True)
 else:
     print("  SKIP  publish 无凭据实测（包不在 ../out/）")
 
