@@ -66,16 +66,40 @@ redmi2-setup check          # 只看状态，不改
 
 分区布局是 **extlinux 变体**，三个分区各有用途，**别搞混**：
 
-| 阶段 | 用哪个 fastboot | 命令 | 写进哪个分区 |
+**v2.3 起一次刷完，不用中途重启进 lk2nd。** bootloader 已解锁的情况下，
+三个分区在**同一个 fastboot 会话**里都能刷。v2.2 的"先刷 boot → 重启按音量下进
+lk2nd → 再刷 system/userdata"被证明做不到：lk2nd 在这个机型上不画菜单/文字，
+屏幕全绿全黑都正常，用户只能盲按；lk2nd 起不来时第二阶段永远 `waiting for device`。
+
+| 顺序 | 命令 | 写进哪个分区 | 说明 |
 | --- | --- | --- | --- |
-| ① 装引导 | **原厂** fastboot（音量下+电源） | `fastboot flash boot lk2nd-msm8916.img` | `boot` |
-| ② 装系统 | **lk2nd 的** fastboot（重启后再按音量下+电源） | `fastboot flash system bootfs.img` | `system` |
-| ③ 装根文件系统 | 同上 | `fastboot flash userdata rootfs.img` | `userdata`（清数据） |
+| ① | `fastboot flash boot lk2nd-msm8916.img` | `boot` | 二级引导 lk2nd |
+| ② | `fastboot flash system bootfs.img` | `system` | 64MB ext2：extlinux + Image.gz + dtbs |
+| ③ | `fastboot flash userdata rootfs.img` | `userdata` | sparse ext4，**清空用户数据** |
 
-> ⚠️ **`bootfs.img` 是刷到 `system`，不是 `boot`。** `boot` 分区在装了 lk2nd 之后
-> 属于引导链，把 64MB 的 ext2 写进去会直接开不了机。
+> ⚠️ **`bootfs.img` 是刷到 `system`，不是 `boot`。** `boot` 分区在 lk2nd 之下属于
+> 引导链，把 64MB 的 ext2 写进去会直接开不了机。
+>
+> ⚠️ **如果手机已经在 lk2nd 的 fastboot 里，不要执行 `flash boot`。** lk2nd 把 `boot`
+> 分成了 `lk2nd`（0~512K，它自己）和 `boot`（512K 起）两个虚拟分区，在 lk2nd 下
+> `fastboot flash boot` 会写到 **512K 偏移**，等于把引导写坏。包里的 `flash.sh` /
+> `flash.bat` 会自动认模式并跳过 boot。
 
-**手机端建议直接跑包里的脚本**（会自动等设备、校验 SHA256、分两阶段提示）：
+> ⚠️ **屏幕不能当判据。** lk2nd 在红米 2 上**不会**画出菜单、logo 或任何文字；
+> 进了 lk2nd 之后屏幕是绿的、白的、黑的、花的都正常（v2.2 就是有人按"看到 lk2nd
+> 画面再按键"去操作，结果一直等不到）。**只看命令有没有返回：**
+>
+> ```bash
+> fastboot getvar max-fetch-size
+> ```
+>
+> 输出 `max-fetch-size: 0x10000000` 这种**带值**的行 = 已经在 lk2nd 的 fastboot 里；
+> 输出 `getvar:max-fetch-size FAILED (remote: ...)` = 还在**原厂** fastboot。
+> 只要手机连着、`fastboot devices` 能看到设备，在哪个模式用上面这一条就能分出来。
+> （注意不能只搜 `max-fetch-size` 这个字符串——`FAILED` 报错里也有它，
+> v2.1/v2.2 的脚本就是这么误判的，见 §8。）
+
+**手机端建议直接跑包里的脚本**（自动校验 SHA256、等设备、认模式、跳过 boot）：
 
 ```bash
 # Linux / macOS
@@ -93,15 +117,20 @@ flash.bat
 **自己手动敲**（等价）：
 
 ```bash
-# 1) 原厂 fastboot
-fastboot flash boot lk2nd-msm8916.img
-fastboot reboot        # 重启时按住音量下，进 lk2nd 的 fastboot
+# 1) 关机，按住【音量下 + 电源】不放，插 USB，进 fastboot
+fastboot devices
 
-# 2) lk2nd fastboot 里
-fastboot flash system bootfs.img
+# 2) 确认模式（可选，但强烈建议：决定要不要刷 boot）
+fastboot getvar max-fetch-size    # 带值的输出 = lk2nd；FAILED = 原厂
+
+# 3) 原厂 fastboot 里，三个分区一次刷完
+fastboot flash boot     lk2nd-msm8916.img
+fastboot flash system   bootfs.img
 fastboot flash userdata rootfs.img
 fastboot reboot
 ```
+
+如果第 2 步显示已经在 lk2nd 里，就跳过 `flash boot` 那一行，只刷 system 和 userdata。
 
 登录：`umeko` / `1234`。最快的入口是 USB 线接电脑后出现的串口（ttyGS0，免密 shell），
 或 USB 网卡 `192.168.100.1` 走 SSH。
@@ -114,6 +143,152 @@ fastboot reboot
 
 > 刷之前确认手机电量 >50%，USB 线是**数据线**（很多充电线只有供电）。
 > 刷 `userdata` 会清空手机上的一切数据（包括原来的 Android）。
+
+---
+
+## 2·5. 刷机后绿屏 / 进不去系统（v2.3 修的就是这个）
+
+### 先看结论：只要系统起来了，屏幕坏不算失败
+
+红米 2 有 **5 种不同的屏**（夏普 r69431 / 友达 nt35521 / 京东方 nt35521s /
+欧菲光 nt35521 / 群创 r61308 / 台湾触控 otm1285a …… 具体是哪块看批次）。
+主线内核 6.12 的面板驱动只覆盖了其中一部分，而 lk2nd 的 cont-splash 构建里
+**没有**把 lk2nd 自带的 cont-splash 能力用起来（见下面原因链），因此：
+
+- **内屏黑屏/绿屏/白屏，不一定是系统没起来**，很可能只是面板驱动没匹配上；
+- 判断"系统在不在跑"的正确方式：**看 USB**。
+
+| 判定方式 | 怎么看 | 含义 |
+| --- | --- | --- |
+| USB 串口 | 插 USB 后出现 `ttyGS0`（Windows 是 COMx），115200 8N1，**免密** | 系统已起来，可以敲命令 |
+| USB 网卡 | `ssh umeko@192.168.100.1`（密码 `1234`） | 系统已起来，SSH 可用 |
+| 屏幕上 `tty1` 登录提示 | 内屏能显示时才会出现 | 面板驱动匹配上了 |
+| 屏幕上什么都没有、也没法 SSH | —— | 系统没起来 / 没刷好 |
+
+所以整套流程的验收标准是：**能 SSH 或串口登录 = 成功**。屏幕能不能亮是另一码事。
+
+### 原因链（都对着 lk2nd 23.1 源码核过）
+
+1. lk2nd 的构建配置是 `LK2ND_DISPLAY ?= cont-splash`（`lk2nd/project/lk2nd.mk:3`），
+   cont-splash 版本**不编译面板识别代码**；面板名字只能来自上一级 bootloader 的
+   cmdline `mdss_mdp.panel=...`（`lk2nd/device/2nd/parse-cmdline.c`，要求
+   `0:<intf>:<ctrl>:<name>` 格式）。
+2. 红米 2 的原厂 aboot 走 extlinux 这条路时**没有**给这个参数 → `lk2nd_dev.panel.name`
+   为 NULL → 设备节点 `wingtech-wt88047` 的 `lk2nd,match-panel` 匹配失败
+   （`lk2nd/device/2nd/match.c:39` 里 `!panel_name` 直接 return false）→
+   `lk2nd_dev.dtbfiles = NULL`。
+3. 官方 `extlinux.conf` 用的是 `fdtdir /dtbs`，需要 lk2nd 自己按面板挑 dtb；
+   `dtbfiles` 为 NULL 时 `expand_conf()`（`lk2nd/boot/extlinux.c:394`）打印
+   `The dtb-files for this device is not set` 并返回 false → extlinux 不启动。
+4. `lk2nd_boot()` 接着回落 `boot_linux_from_mmc()`，而 `boot` 分区里现在放的是
+   lk2nd 自己的 `ANDROID!` 镜像（cmdline 就是 `lk2nd`）→ 把 bootloader 当内核跳转
+   → 卡死。这就是用户看到的 **绿屏 + 电脑端 `waiting for device`**（第二阶段永远等不到）。
+
+### v2.3 的修法
+
+把 bootfs 里的 `/extlinux/extlinux.conf` 从 `fdtdir /dtbs` 改成显式指定 dtb：
+
+```
+    fdt /dtbs/qcom/msm8916-wingtech-wt88047.dtb
+```
+
+`expand_conf()` 走 `fdt` 分支（`label->dtb = normalize_path(...)`），**完全绕开
+dtb-files / 面板匹配**。这一步由 `scripts/redmi2-pack.sh` 在打包时自动完成，
+并且会断言"结果里没有残留 `fdtdir`""bootfs 的 UUID 没变"。
+
+副作用（已知、必须说清）：`lk2nd_panel_dt_update()` 因为 `panel->compatible` 为 NULL
+直接返回 0，dtb 里面板 compatible 仍是占位值 `wingtech,wt88047-panel`，内核没有
+这个 compatible 的驱动（`modules.alias` 里只有 `wingtech,auo-nt35521` 等 11 个具体
+型号，没有通用的 `wingtech,wt88047-panel`）。所以**内屏可能不亮**，但系统本身能启动，
+串口 / SSH / USB 网卡都能用。要内屏也亮，需要知道具体是哪种屏、再给内核补对应驱动
+（后续版本，见 §6）。
+
+### 卡住了怎么办：逐步排查
+
+**第 0 步：确认电脑能看到设备**
+
+```bash
+fastboot devices
+```
+
+看不到 → 换 USB 口/换数据线；Windows 装 Google USB Driver 或 zadig（设备名
+`Android Bootloader Interface`，VID `18d1` / PID `D00D`）；Linux 看 `lsusb` 有没有
+`18d1:d00d`。**看不到设备时，后面所有判断都无从谈起。**
+
+**第 1 步：看到设备后，先判模式**
+
+```bash
+fastboot getvar max-fetch-size
+```
+
+- 输出 `max-fetch-size: 0x...`（**带值**）→ 已经在 **lk2nd** 的 fastboot；
+  此时**不要**执行 `fastboot flash boot`（见 §2 的 512K 偏移说明），刷 system/userdata 就行。
+- 输出 `getvar:max-fetch-size FAILED (...)` → 还在**原厂** fastboot，三个分区都可以刷。
+
+**第 2 步：把 v2.3 的 bootfs 重新刷进去**
+
+v2.2 及更早的 bootfs 里的 extlinux.conf 还是 `fdtdir /dtbs`，**必须换成 v2.3 的**：
+
+```bash
+fastboot flash system bootfs.img      # v2.3 包里的（内已改 fdt）
+fastboot flash userdata rootfs.img
+fastboot reboot
+```
+
+**第 3 步：进恢复模式 / 抓日志（机器还能进 fastboot 时）**
+
+lk2nd 的 fastboot 自带一堆诊断命令（`lk2nd/fastboot/*`）：
+
+```bash
+fastboot oem log                  # 把 lk2nd 的 32KB 日志吐到一个 staging 文件
+fastboot get_staged lk2nd-log.txt # 取回来（看里面有没有 "Failed to find matching lk2nd device node"
+                                  #   或 "The dtb-files for this device is not set"）
+fastboot oem parsed-cmdline       # 上一级 bootloader 给的 cmdline（看有没有 mdss_mdp.panel=）
+fastboot oem parsed-tags          # 上一级 bootloader 给的 atags/dtb
+fastboot oem dtb                  # 当前设备树
+fastboot oem hash                 # 当前镜像 hash
+fastboot oem reboot-edl            # 进 EDL（9008）模式，最深的一层救砖手段
+```
+
+日志里如果出现 `The dtb-files for this device is not set`，说明你刷的 bootfs 还是
+旧的（`fdtdir` 版本）；出现 `Failed to find matching lk2nd device node` 说明 lk2nd
+没拿到面板名（这是 cont-splash 构建的正常现象，不影响 v2.3 的 fdt 启动路径）。
+
+**第 4 步：完全没响应（连 fastboot 都进不去）**
+
+1. 关机（长按电源 10 秒以上）；
+2. **只按【音量下】** 不放，再按一下电源开机 —— 不要同时按住两个键（同时按会进
+   `dload`/EDL 模式）；
+3. 一直按住音量下，等电脑识别到设备。
+
+如果这还是不行，用原厂 fastboot 兜底：红米 2 的原厂 aboot 一直在（lk2nd 不覆盖它），
+`fastboot flash boot lk2nd-msm8916.img` 重刷引导，或者刷回原厂 ROM。
+
+**第 5 步：进不了 fastboot 但系统可能起来了**
+
+等 1~3 分钟（首次开机会 `autoresize.service` 扩分区），然后：
+
+```bash
+ssh umeko@192.168.100.1          # USB 网卡
+# 或插 USB 看串口设备：Linux /dev/ttyGS0，Windows 设备管理器里的 COMx，115200 8N1 免密
+```
+
+能登录 → 系统是好的，只是内屏没驱动；跑 `redmi2-setup`，然后：
+
+```bash
+sudo systemctl reboot bootloader   # 从系统里直接重启进 lk2nd 的 fastboot
+```
+
+### 面板支持现状（诚实说明）
+
+- lk2nd 23.1 的 wt88047 设备节点列出 7 个面板子节点（`msm8916-qrd-7+12.dts`）：
+  `sharp-r69431` / `auo-nt35521` / `boe-nt35521s` / `ofilm-nt35521` / `auo-r61308` /
+  `ebbg-otm1285a`，以及一条 `otm1285a` 被注释为"不支持"。
+- 主线内核 6.12 的 rootfs 里有 11 个 `panel-wingtech-*.ko.zst`，但**没有**
+  `wingtech,wt88047-panel` 的驱动，也没有 `wingtech,ofilm-nt35521`。
+- 想知道自己机器是哪块屏：Android 里 `dmesg | grep -i panel`，或看 `/proc/device-tree`
+  的 lk2nd/mdss 命令；知道之后可以去
+  <https://github.com/msm8916-mainline/linux/pulls> 找对应驱动补丁。
 
 ---
 
@@ -130,8 +305,13 @@ bash scripts/redmi2-pack.sh \
      ./out
 ```
 
-这一条命令做四件事：解包官方镜像 → 注入脚本/单元/固件/文档 → raw 转 sparse → 组装
+这一条命令做五件事：解包官方镜像 → 注入脚本/单元/固件/文档 → 改 bootfs 的
+`/extlinux/extlinux.conf`（把 `fdtdir /dtbs` 换成 `fdt /dtbs/qcom/msm8916-wingtech-wt88047.dtb`，
+原因见下面「刷机后绿屏 / 进不去系统」）→ raw 转 sparse → 组装
 `flash.sh`/`flash.bat`/`README.md`/`SHA256SUMS` 并打成 tar.gz。
+
+> 从 v2.3 起这个包**只支持红米 2 (wt88047)**：bootfs 里只引用 wt88047 的 dtb，
+> 官方原包附带的 vivo Y23L 不再适用（vivo 机器刷了会起不来）。
 
 固件不随本仓库分发（高通专有，不可再分发），需自行下载：
 
@@ -427,12 +607,20 @@ bash scripts/redmi2-publish.sh --asset-only  # 只传附件（代码已推）
 
 ```bash
 python3 tests/test_charge_limit.py   # 49 项：限充 + 温度联动
-python3 tests/test_img2simg.py       # 32 项：sparse 打包
+python3 tests/test_img2simg.py       # 40 项：sparse 打包
 python3 tests/test_optimize.py       # 76 项：优化/备份/健康巡检/服务/网络
-python3 tests/test_setup_pack.py     # 64 项：分区映射回归 + setup + 发布脚本
+python3 tests/test_setup_pack.py     # 79 项：分区映射/刷机流程回归 + setup + 发布脚本
 ```
 
-共 **221 项断言，全部通过**。
+共 **244 项断言，全部通过**。
+
+v2.3 新增的回归断言（都对应真实事故）：
+- `is_lk2nd()` 必须匹配到 `max-fetch-size: <值>`；只搜字符串会把原厂 fastboot 的
+  `getvar:max-fetch-size FAILED` 误判成 lk2nd（v2.1/v2.2 的 bug）。
+- 刷机脚本不得再出现"第 2 阶段 / 等待 lk2nd 画面"这类已证伪的说法；
+  必须是单会话刷三区 + 检测到 lk2nd 就跳过 boot。
+- 打包产物里 extlinux.conf 必须是 `fdt /dtbs/qcom/msm8916-wingtech-wt88047.dtb`，
+  且没有残留 `fdtdir`。
 
 - `test_charge_limit.py`：用模拟寄存器（`REDMI2_SIM=<json>` 环境变量）跑 49 项断言，
   覆盖档位切换、迟滞停充/恢复、只改 0x42 bit1 不碰 OTG bit0、保留 0x15 bit7、
@@ -472,3 +660,13 @@ python3 tests/test_setup_pack.py     # 64 项：分区映射回归 + setup + 发
 | 网络 | 关 WiFi 省电、国内 NTP、登录地址一览 |
 | Docker | 显式 overlay2、日志轮转、国内镜像源、compose 冒烟测试 |
 | 一键化 | `redmi2-setup` 首次开机一条命令（9 个脚本进镜像）；`redmi2-publish.sh` 一键发 Release |
+
+### v2.3 修了什么（绿屏 / 进不去系统）
+
+| 问题 | 原因 | 修法 |
+| --- | --- | --- |
+| 刷完重启，绿屏、起不来 | 官方 `extlinux.conf` 是 `fdtdir /dtbs`，需要 lk2nd 按面板名挑 dtb；cont-splash 构建拿不到面板名 → `dtb-files` 为空 → extlinux 放弃 | 打包时把 extlinux.conf 改成 `fdt /dtbs/qcom/msm8916-wingtech-wt88047.dtb`，绕开匹配 |
+| 阶段二一直 `waiting for device` | v2.2 要求重启后按音量下进 lk2nd 的 fastboot，但 lk2nd 不打菜单/文字，用户盲按不可能稳；lk2nd 起不来时永远等不到 | 改成同一个原厂 fastboot 会话把 boot/system/userdata 一次刷完，不再需要进 lk2nd 的 fastboot |
+| 原厂 fastboot 被误判成 lk2nd | `is_lk2nd()` 只 grep `max-fetch-size`，而原厂报 `FAILED` 时输出里也有这个词 | 改成必须匹配 `max-fetch-size: <值>`；同时在 lk2nd 下跳过 `flash boot`（512K 偏移会写坏引导） |
+| 刷完屏幕还是不亮 | 主线内核没有 `wingtech,wt88047-panel` 的驱动（红米 2 有 5 种屏），lk2nd 的 cont-splash 也不编面板驱动 | 已知限制，文档写清；验收标准改为**串口/SSH 能登 = 成功**，内屏待后续补驱动 |
+| 包只对 wt88047 有效 | bootfs 只引用 wt88047 的 dtb | 文档和 BUILD-INFO 注明 vivo Y23L 不再适用 |

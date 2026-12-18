@@ -230,20 +230,36 @@ sudo redmi2-backup df             # 磁盘占用汇总
 
 ## 十一、重新刷机 / 救砖
 
-刷机包里的 `flash.sh`（Linux）或 `flash.bat`（Windows）会自动分两阶段，
-中间要按住音量下进 lk2nd 的 fastboot。三个分区别搞混：
+刷机包里的 `flash.sh`（Linux）或 `flash.bat`（Windows）会在**同一个 fastboot 会话里**
+一次把三个分区刷完（v2.3 起，不用中途重启进 lk2nd 的 fastboot）：
 
-| 阶段 | 命令 | 写进哪 |
+| 顺序 | 命令 | 写进哪 |
 | --- | --- | --- |
-| 原厂 fastboot | `fastboot flash boot lk2nd-msm8916.img` | `boot` |
-| lk2nd fastboot | `fastboot flash system bootfs.img` | `system`（不是 boot！） |
-| lk2nd fastboot | `fastboot flash userdata rootfs.img` | `userdata`（清数据） |
+| 1 | `fastboot flash boot lk2nd-msm8916.img` | `boot`（二级引导 lk2nd） |
+| 2 | `fastboot flash system bootfs.img` | `system`（不是 boot！） |
+| 3 | `fastboot flash userdata rootfs.img` | `userdata`（清数据） |
+
+刷完后 `fastboot reboot`，lk2nd 会自己从 `system` 里的 extlinux 启动 Linux，**不需要**
+你进 lk2nd 的 fastboot 去操作。
+
+> 如果手机已经在 lk2nd 的 fastboot 里，脚本会自动跳过 `flash boot`：lk2nd 下
+> `boot` 分区被拆成 `lk2nd`(0~512K)+`boot`(512K 起)，这时 `flash boot` 会写到
+> 512K 偏移把引导写坏。
 
 只想换系统、保留 lk2nd：`sudo bash flash.sh --rootfs-only`
 
-- 救砖：lk2nd 不动原厂 bootloader，最差也能进原厂 fastboot（音量下+电源），
-  `fastboot flash boot <原厂boot.img>` 即可恢复。
-- 刷回 Android：小米官方线刷包（MiFlash）。
+### 刷机后绿屏 / 进不去系统
+
+- 先别慌：lk2nd 在红米 2 上**不画菜单、不画文字**，屏幕绿的/白的/黑的都正常。
+  判断系统有没有起来看 USB：`ssh umeko@192.168.100.1` 或插 USB 看串口
+  （ttyGS0 / COMx，115200 8N1，免密）。能登录就是好的，内屏不亮多半是面板驱动没匹配上。
+- 系统起不来、也进不去：长按电源 10 秒关机 → 开机瞬间**只按【音量下】**不放（不按电源）
+  → 电脑 `fastboot devices` 能看到设备后，重新跑 `flash.sh`。
+- 原厂 bootloader 一直在（lk2nd 不覆盖它），所以**永远能回原厂 fastboot**；
+  最差用小米官方线刷包（MiFlash）刷回 Android。
+- 诊断（在原厂 fastboot 或 lk2nd fastboot 里都行）：
+  `fastboot getvar max-fetch-size`（带值=lk2nd，FAILED=原厂）、
+  `fastboot oem log` + `fastboot get_staged lk2nd-log.txt`。
 - **不要动 modem 分区**（WiFi/基带固件在里边）。
 
 ## 十二、命令速查

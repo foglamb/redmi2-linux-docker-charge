@@ -126,9 +126,40 @@ check("flash.sh 有 lk2nd 模式检测", "is_lk2nd" in sh_txt and "max-fetch-siz
 check("flash.sh 校验 SHA256SUMS", "sha256sum -c" in sh_txt)
 check("flash.sh 全片刷写前会等设备", "wait_device" in sh_txt)
 
-# 危险提示：第 2 阶段刷 system 前，如果不在 lk2nd 模式必须警告
-m = re.search(r"wait_device \"lk2nd fastboot\"[^\n]*\n(.*?)\nfi", sh_txt, re.S)
-check("lk2nd 检测不通过时会要求确认", bool(m) and "yes" in m.group(1))
+# --- v2.3 流程回归：同一个 fastboot 会话把三个分区一起刷 ---
+# v2.2 要求"先原厂刷 boot → 重启按住音量下进 lk2nd → 再刷 system/userdata"。
+# 但 lk2nd 在红米 2 上不画菜单/文字，屏幕全绿全黑都正常，用户只能盲按；
+# 且 lk2nd 起不来时第二阶段永远 waiting for device。v2.3 改成单会话刷完。
+check("flash.sh 单会话刷：先等设备再一次刷完", "wait_device" in sh_txt
+      and sh_txt.index("fastboot flash boot") < sh_txt.index("fastboot flash userdata"))
+check("flash.sh 不再要求重启去按音量下进 lk2nd", "wait_lk2nd" not in sh_txt
+      and "第 2 阶段" not in sh_txt)
+check("flash.sh 检测到 lk2nd 模式会跳过 boot", "skip" in sh_txt or "跳过 boot" in sh_txt)
+check("flash.sh 说明 lk2nd 下 boot 偏移（512K）会写坏引导",
+      "512" in sh_txt and "偏移" in sh_txt)
+check("flash.sh 提示屏幕不能当判据（绿/白/黑都正常）",
+      "不会" in sh_txt and ("绿" in sh_txt or "黑" in sh_txt))
+check("flash.bat 单会话刷（无 wait_lk2nd 两阶段）", "wait_lk2nd" not in bat_txt
+      and "第 2 阶段" not in bat_txt)
+check("flash.bat 也判断 lk2nd 并跳过 boot",
+      "getvar max-fetch-size" in bat_txt and "skip_boot" in bat_txt)
+check("flash.bat 提示屏幕不能当判据", "屏幕不能当判据" in bat_txt)
+
+# --- v2.3 回归：is_lk2nd 不能只看 "max-fetch-size" 子串 ---
+# AOSP fastboot 对未知变量打印的是
+#   getvar:max-fetch-size FAILED (remote: 'unknown variable')
+# 里面同样含 max-fetch-size，v2.1/v2.2 会把它误判成 lk2nd，进而在原厂
+# fastboot 下走错误分支。必须匹配到取值成功的格式 "max-fetch-size: <值>"。
+_m = re.search(r"is_lk2nd\(\) \{(.*?)\n\}", sh_txt, re.S)
+_body = _m.group(1) if _m else ""
+check("is_lk2nd 要求冒号后有值（不是裸子串匹配）",
+      "max-fetch-size: " in _body and "*max-fetch-size*" not in _body, _body[:200])
+check("flash.bat 的 is_lk2nd 也要带值匹配",
+      "max-fetch-size: 0x" in bat_txt)
+
+# --- v2.3 文案：不许再声称 lk2nd 会显示画面/菜单 ---
+check("flash.sh 不再说'出现 lk2nd 画面'", "lk2nd 画面" not in sh_txt)
+check("flash.bat 不再说'出现 lk2nd 画面'", "lk2nd 画面" not in bat_txt)
 
 # ====================================================================
 print("\n=== 2. redmi2-pack.sh 产物与分区 ===")
